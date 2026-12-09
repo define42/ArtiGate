@@ -126,7 +126,7 @@ jobs:
         env:
           GOTOOLCHAIN: local
         with:
-          version: v2.13.2
+          version: v2.16.0
           install-mode: goinstall
 
   # ---------------------------------------------------------------------------

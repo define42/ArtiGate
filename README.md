@@ -48,7 +48,7 @@ The local setup below provides both dashboards and the transfer between them.
 
 ### Run the local Docker Compose stack
 
-You need Git, Docker with Docker Compose, OpenSSL, and Go **1.27.1 or newer**
+You need Git, Docker with Docker Compose, OpenSSL, and Go **1.27.5 or newer**
 for the credential command below. The containers include the tools used to
 collect dependencies.
 

@@ -1,7 +1,7 @@
 # ArtiGate — build, test, and lint targets.
 
 # Pin golangci-lint to the same version CI uses (.github/workflows/go.yml).
-GOLANGCI_LINT_VERSION ?= v2.13.2
+GOLANGCI_LINT_VERSION ?= v2.16.0
 GOBIN                  := $(shell go env GOPATH)/bin
 GOLANGCI_LINT         := $(GOBIN)/golangci-lint
 GO_VERSION             := $(shell go env GOVERSION)
