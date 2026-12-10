@@ -198,6 +198,10 @@ class Element {
     return this.text + this.children.map((child) => child.textContent).join("");
   }
 
+  get childElementCount() { return this.children.length; }
+
+  append(...children) { for (const child of children) this.appendChild(child); }
+
   appendChild(child) {
     child.parentElement = this;
     this.children.push(child);
@@ -529,4 +533,26 @@ test("current tree, search, and detail failures remain visible", async () => {
   ui.take("/ui/api/detail").reject(new Error("detail failed"));
   await flush();
   assert.equal(ui.detail.textContent, "Failed to load details: detail failed");
+});
+
+
+test("the artifact Security view lazily opens a report for the exact downloaded bytes", async () => {
+  const ui = dashboard();
+  const [artifact] = await uploadTree(ui);
+  artifact.dispatch("click");
+  const url = "/reports/artifact?sha256=" + "a".repeat(64) + "&subject=uploads%2Ffiles%2Fa.txt";
+  ui.take("/ui/api/detail", { path: "files/a.txt" }).respond({
+    ...detail("a.txt"), security: [{ label: "a.txt", url }],
+  });
+  await flush();
+  const tabs = ui.detail.find("artifact-tabs");
+  const section = ui.detail.find("artifact-security");
+  assert.equal(section.hidden, true);
+  assert.equal(section.children.length, 0);
+  tabs.children[1].onclick();
+  assert.equal(section.hidden, false);
+  assert.equal(section.children[0].href, url);
+  assert.equal(section.children[1].src, url + "&embedded=1");
+  tabs.children[0].onclick();
+  assert.equal(section.hidden, true);
 });

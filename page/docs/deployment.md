@@ -6,7 +6,7 @@ ArtiGate is a single static binary with four subcommands (`keygen`, `low`, `high
 
 ## The Docker image
 
-The `Dockerfile` is a two-stage build, both stages on `golang:1.27.5-alpine`.
+The `Dockerfile` uses `golang:1.27.5-alpine` for the build and runtime stages. It copies pinned Syft and Grype executables from Anchore's images into the runtime image.
 
 **Build stage.** `go.mod`/`go.sum` are copied first so the module-download layer caches independently of source changes (ArtiGate's runtime deps are pure-Go: `certmagic` for ACME/TLS, `gorilla/securecookie`, `hashicorp/go-version`, `golang.org/x/crypto`, `klauspost/reedsolomon` for the UDP diode's forward error correction, and `modernc.org` SQLite). The binary is compiled fully static with CGO disabled, so it runs on any base:
 
@@ -37,8 +37,8 @@ APT, RPM, NPM, container, and Hugging Face files themselves are fetched **over H
 !!! tip "A prebuilt image is published on every merge"
     CI builds and pushes this image to **`ghcr.io/define42/artigate`** on every push to `main`, tagged `latest`, with the commit SHA, and with an automatically bumped semver tag.
 
-!!! note "The high side needs almost none of this"
-    The **high side never invokes** `go`, `git`, `pip`, `mvn`, or `npm` and never fetches upstream. It uses `gnupg` only when signing regenerated APT/RPM repositories (`--apt-gpg-key` / `--rpm-gpg-key`); otherwise it needs nothing but the binary. A high-only deployment can therefore use a much slimmer image (binary + optionally gnupg). The shared image above is convenient but over-provisioned for the high side.
+!!! note "High-side tools"
+    A high-only deployment needs the ArtiGate binary, GnuPG when signing regenerated APT/RPM repositories, and Syft and Grype when artifact scanning is enabled.
 
 The image creates a system user/group `artigate`, installs the binary at `/usr/local/bin/artigate`, sets the Go cache environment, pre-creates the working directories, and drops privileges:
 
@@ -292,6 +292,48 @@ curl -fT go-bundle-000042.tar.gz -H "Authorization: Bearer $TOKEN" \
   https://artigate-high.local/diode/go-bundle-000042.tar.gz
 ```
 
+## Offline artifact scanning
+
+With scanning enabled, the high side snapshots verified files for each new bundle. For a split collection, the final bundle supplies the complete inventory. After the import commits, a background worker generates Syft JSON SBOMs and scans them against a local Grype vulnerability database. It scans resolved container images with their layers assembled and scans opaque OCI manifests and payload blobs as files. The container detail page links to the corresponding subjects. If the Grype database is unavailable, the worker saves the bundle's inventory and resumes matching when a valid database is installed. It publishes the bundle index and reports together.
+
+1. On a connected host, run the same Grype version as the high side and use `grype db list` to get the current archive's **DB URL** and SHA-256 **Checksum**. Download the archive, verify its checksum, and transfer it to the high host as `grype-db.tar.zst`.
+2. With the Compose stack configured, build the updated high-side image with `docker compose build high`. For an air-gapped host, build it using the same Compose project name on a connected machine, then transfer and load the tagged image. Import the archive into the persistent `high-data` volume. The archive must be readable by the container's `artigate` user.
+
+    ```bash
+    docker compose run --rm --no-deps --entrypoint grype \
+      -v "$PWD/grype-db.tar.zst:/tmp/grype-db.tar.zst:ro" \
+      high db import /tmp/grype-db.tar.zst
+    docker compose run --rm --no-deps --entrypoint grype high db status
+    ```
+
+3. Set `ARTIGATE_SCAN_ARTIFACTS=on` in the Compose `.env` and run `docker compose up -d high`. Scanning defaults to off.
+
+For a native deployment, install `syft` and `grype` on the high-side service's `PATH`. As the service user, run these commands, set the same `GRYPE_DB_CACHE_DIR` in the service environment, and add `--scan-artifacts` to the `artigate high` invocation.
+
+```bash
+export GRYPE_DB_CACHE_DIR=/var/lib/artigate-high/grype-db
+grype db import ./grype-db.tar.zst
+grype db status
+```
+
+### Refresh vulnerability results
+
+Repeat the database import when a fresh archive arrives, using the same cache as the running high-side service. With scanning enabled, the worker checks the local database build and schema and reruns Grype against saved SBOMs that need an update. This can surface a new CVE in an artifact whose bytes have stayed the same. The previous report stays readable until a replacement is ready, including during a failed refresh. Earlier reports remain in the artifact's history. Grype's default maximum database age is five days.
+
+The worker also inventories artifacts in newly committed bundles and retries failed scans. A database-only refresh reuses the saved SBOM byte-for-byte. If an artifact predates scanning, or its older SBOM lacks the primary package, distribution or original filename, collect the same pinned artifact with **Full bundle** (`"force": true`) to generate a new inventory. For the Uploads stream, re-upload the original file under its original filename.
+
+### Find an artifact or CVE
+
+Open **Security** on the high-side dashboard, or visit `/reports/`. Search by CVE identifier to find matching artifacts, or enter an artifact name, bundle ID or SHA-256 digest. Hugging Face snapshot links preserve the repository, pinned revision and file path. Open an artifact's detail view for its component count, vulnerabilities by severity, scan time, SBOM, and current and previous reports.
+
+Read **Inventory coverage** alongside the findings. For package streams, **Verified primary package** means the expected package name, type and version from the verified bundle occur in the SBOM. Standalone OS packages also need the correct distribution and release for matching. Older reports and uploads can lack that context. For container images, coverage describes the assembled filesystem and any distribution that Syft identified. Zero matches refers to the components and distribution context available to Grype.
+
+Compare the displayed database build date with the date of the latest archive you transferred. **Current for installed database** means that the report matches the local database. **Rescan pending** indicates that the installed database has changed. **Report uses newer database** indicates a database rollback. **Database failed validation** shows the installed build date when Grype rejects it, for example when it is too old. **Database unknown** means the worker could not identify an installed build. Use `grype db status` with the service's cache directory to diagnose it. **Scanning disabled** means the high-side worker is off. An artifact with **No SBOM recorded** still needs its first scan.
+
+For automation, fetch `/reports/<bundle-id>/index.json` to map subjects and digests to their JSON files. Reports remain available after a mutable upload is replaced or deleted. Budget disk space for pending snapshots, scanner work files, the Grype database and report history. Completed reports have no automatic expiry.
+
+To retain scan history and pending work across a restore, stop the high-side service and back up `<root>/scan-reports` and `<root>/scan-queue` alongside the matching high-side backup. ArtiGate's repository backup and checkpoint commands cover the mirror and its import state. The scanner can rebuild its search catalog from the saved reports. Reimport the Grype database on the restored host.
+
 ## State, volumes, and backups
 
 Each side keeps durable state under its `--root`. Plan capacity and backups for these directories.
@@ -318,6 +360,8 @@ Use storage that supports file and directory `fsync` and atomic renames. ArtiGat
 | `<root>/cache/download` | The installed, immutable artifact tree served to clients |
 | `<root>/quarantine` | Retained out-of-order future bundles awaiting their predecessor |
 | `<root>/tmp/<bundleID>` | Staging area for archive extraction and hash verification |
+| `<root>/scan-queue` | Pending artifact snapshots for the offline scan worker |
+| `<root>/scan-reports` | Completed per-bundle SBOMs and vulnerability reports |
 | `<landing>` (default `/var/spool/diode-in`) | Incoming bundles; processed files move to `<landing>/imported`, replays to `<landing>/duplicates` |
 
 !!! tip "Account for disk growth"

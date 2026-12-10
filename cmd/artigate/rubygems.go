@@ -913,12 +913,14 @@ func (s *HighServer) rubygemsDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "File size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(filename, gemFileRel(filename), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	fields = append(fields, UIDetailField{Label: "Registry path", Value: "/rubygems/gems/" + filename, Mono: true})
 	downloads := []UIDownload{{Label: filename, URL: "/rubygems/gems/" + filename}}
-	return UIDetail{Title: name, Subtitle: token, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: token, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // gemLineDetailFields renders a stored info line's parsed ruby/rubygems

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -223,6 +224,75 @@ type fakeHFRepoUpstream struct {
 // hexSHA is a file content's bare hex sha256 (no "sha256:" prefix).
 func hexSHA(b []byte) string {
 	return strings.TrimPrefix(containerSHA(b), "sha256:")
+}
+
+// Two names in one signed snapshot resolve to the same stored blob, but
+// Syft's Python requirements cataloger depends on the selected filename.
+func importHFScanAliases(t *testing.T) (*HighServer, string, string, string) {
+	t.Helper()
+	const repo = "example/models"
+	rev := strings.Repeat("a", 40)
+	body := []byte("requests==2.31.0\n")
+	up := fakeHFRepoUpstream{sha: rev, files: map[string][]byte{"env/requirements.txt": body, "README.md": body}}
+	hub := fakeHFHub(t, nil, map[string]fakeHFRepoUpstream{repo: up}, "")
+	ls, priv := newHFLowServer(t, hub.URL)
+	res, err := ls.CollectHF(t.Context(), HFCollectRequest{Repos: []string{repo}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := newTestHighServer(t, priv.Public().(ed25519.PublicKey))
+	hs.cfg.ScanArtifacts = true
+	importNextUploads(t, ls, hs, res.BundleID)
+	return hs, res.BundleID, rev, hexSHA(body)
+}
+
+func TestHFScanUsesSignedSnapshotFilenames(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installScanStub(t, bin, "syft", `for arg do :; done
+file=${arg#file:}
+test "$(cat "./$file")" = "requests==2.31.0"
+printf '{"artifacts":[],"input_name":"%s"}' "$file"`)
+	installScanStub(t, bin, "grype", `echo '{"matches":[]}'`)
+	hs, id, revision, digest := importHFScanAliases(t)
+	hs.setScanDBStatus(scanSecurityStatus{Known: true})
+	hs.processScanQueue(t.Context())
+	raw := func(url string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		hs.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", url, w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+	var index bundleScanIndex
+	if err := json.Unmarshal([]byte(raw("/reports/"+id+"/index.json")), &index); err != nil {
+		t.Fatal(err)
+	}
+	if len(index.Artifacts) != 2 || index.Artifacts[0].SBOM == index.Artifacts[1].SBOM {
+		t.Fatalf("expected two distinct snapshot files: %+v", index.Artifacts)
+	}
+	detail, err := hs.hfDetail("example/models@main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"env/requirements.txt", "README.md"} {
+		name := hfScanFileSubject("example/models", revision, file)
+		found := false
+		for _, report := range index.Artifacts {
+			if report.Artifact == name && report.SHA256 == digest {
+				found = strings.Contains(raw(report.SBOM), `"input_name":"`+filepath.Base(file)+`"`)
+			}
+		}
+		if !found {
+			t.Errorf("missing named SBOM for %s", name)
+		}
+		want := securityLink(file, name, digest)
+		if !slices.Contains(detail.Security, want) {
+			t.Errorf("missing snapshot file link %s in %+v", want.URL, detail.Security)
+		}
+	}
 }
 
 // fakeHFHub serves the given "org/name:tag" variants over the Ollama-style

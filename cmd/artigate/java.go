@@ -401,7 +401,7 @@ func (s *HighServer) mavenDetail(spec string) (UIDetail, error) {
 	if sum, err := s.detailDigests.get(filepath.Join(dir, artifactID+"-"+version+".jar")); err == nil {
 		fields = append(fields, UIDetailField{Label: "JAR SHA-256", Value: sum, Mono: true})
 	}
-	return UIDetail{Title: groupID + ":" + artifactID, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: groupID + ":" + artifactID, Subtitle: version, Fields: fields, Downloads: downloads, Security: s.localDownloadSecurity(downloads)}, nil
 }
 
 func isMavenChecksum(name string) bool {

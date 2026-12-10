@@ -890,7 +890,8 @@ func (s *HighServer) galaxyDetail(spec string) (UIDetail, error) {
 		{Label: "Download path", Value: "/galaxy/download/" + st.Filename, Mono: true},
 	}
 	downloads := []UIDownload{{Label: st.Filename, URL: "/galaxy/download/" + st.Filename}}
-	return UIDetail{Title: namespace + "." + name, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	security := []UIDownload{securityLink(st.Filename, galaxyFileRel(namespace, name, st.Filename), st.SHA256)}
+	return UIDetail{Title: namespace + "." + name, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // galaxyDepsSummary renders a stored dependency map for the detail panel:

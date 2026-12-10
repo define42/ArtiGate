@@ -630,12 +630,13 @@ func (s *HighServer) tfProviderDetail(ns, typ, version string) (UIDetail, error)
 	if len(st.Protocols) > 0 {
 		fields = append(fields, UIDetailField{Label: "Protocols", Value: strings.Join(st.Protocols, ", ")})
 	}
-	var downloads []UIDownload
+	var downloads, security []UIDownload
 	for _, pl := range st.Platforms {
 		fields = append(fields, UIDetailField{Label: pl.OS + "/" + pl.Arch, Value: pl.SHA256, Mono: true})
+		security = append(security, securityLink(pl.Filename, pl.Path, pl.SHA256))
 		downloads = append(downloads, UIDownload{Label: pl.Filename, URL: "/" + pl.Path})
 	}
-	return UIDetail{Title: ns + "/" + typ, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: ns + "/" + typ, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 func (s *HighServer) tfModuleDetail(ns, name, system, version string) (UIDetail, error) {
@@ -651,11 +652,13 @@ func (s *HighServer) tfModuleDetail(ns, name, system, version string) (UIDetail,
 	if st, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Archive size", Value: formatBytes(st.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink("module.tar.gz", rel, sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	downloads := []UIDownload{{Label: "module.tar.gz", URL: "/" + rel}}
-	return UIDetail{Title: ns + "/" + name + "/" + system, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: ns + "/" + name + "/" + system, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

@@ -860,12 +860,14 @@ func (s *HighServer) vsxDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Archive size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(st.Filename, vsxFileRel(publisher, name, st.Filename), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	fields = append(fields, UIDetailField{Label: "Asset path", Value: "/vsx/assets/" + publisher + "/" + name + "/" + version, Mono: true})
 	downloads := []UIDownload{{Label: st.Filename, URL: "/vsx/files/" + publisher + "/" + name + "/" + st.Filename}}
-	return UIDetail{Title: id, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: id, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

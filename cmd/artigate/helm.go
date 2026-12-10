@@ -776,7 +776,8 @@ func (s *HighServer) helmDetail(spec string) (UIDetail, error) {
 	}
 	fields = append(fields, UIDetailField{Label: "Digest", Value: st.Digest, Mono: true})
 	downloads := []UIDownload{{Label: st.Filename, URL: "/helm/" + mirror + "/charts/" + st.Filename}}
-	return UIDetail{Title: chart, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	security := []UIDownload{securityLink(st.Filename, helmChartRel(mirror, st.Filename), st.Digest)}
+	return UIDetail{Title: chart, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

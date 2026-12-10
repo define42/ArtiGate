@@ -149,6 +149,7 @@ artigate high \
 | `--quarantine` | `""` (defaults to `<root>/quarantine`) | Directory for out-of-order future bundles |
 | `--public-key` | `""` (**required**) | Base64 Ed25519 public key path |
 | `--import-interval` | `10s` | Bundle import scan interval; `0` disables background import |
+| `--scan-artifacts` | `ARTIGATE_SCAN_ARTIFACTS` or `false` | Inventory verified imported artifacts with Syft and scan saved SBOMs with Grype when the local database changes |
 | `--apt-gpg-key` | `""` | GPG key id used to sign regenerated APT repositories (InRelease); unset serves them unsigned |
 | `--rpm-gpg-key` | `""` | GPG key id used to sign regenerated RPM repositories (repomd.xml.asc); unset serves them unsigned |
 | `--apk-rsa-key` | `""` | PEM RSA private key path used to sign regenerated Alpine APKINDEX files; unset serves them unsigned |
@@ -163,6 +164,7 @@ artigate high \
 - `POST /admin/uploads/delete` — remove one mirrored [upload](ecosystems/uploads.md) (same loopback restriction)
 - `GET /admin/missing`
 - `GET /admin/status`
+- `GET /reports/` — artifact security dashboard, database status, CVE lookup and report history
 - `GET /healthz` (liveness)
 - `GET /readyz` → `200 ok` / `503` with the failing checks — blocked streams, undrained backlog, stalled/failing import passes, exhausted transport quota (`?verbose` lists every check)
 - `GET /metrics` → Prometheus telemetry
@@ -382,6 +384,15 @@ Delivery is **best-effort and fire-and-forget**: each event is one background PO
 | Variable | Side | Default | Meaning |
 |---|---|---|---|
 | `ARTIGATE_HIGH_ALLOW_REMOTE_ADMIN` | high | `off` | The high side's state-changing admin endpoints (`POST /admin/import`, `POST /admin/uploads/delete`) answer only **loopback** callers by default; other callers get `403 admin endpoint restricted to local callers`. Set `1`/`true`/`on`/`yes` to permit remote callers when a published-port or reverse-proxy hop makes local admin appear non-loopback — and keep the listener itself restricted at the host. Any other value is fatal |
+
+### Artifact scanning
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARTIGATE_SCAN_ARTIFACTS` | `off` | Enable the high-side scanner for new imports and Grype database updates |
+| `GRYPE_DB_CACHE_DIR` | Grype's cache location (Compose uses `/var/lib/artigate/grype-db`) | Directory used by both the database import command and the scanner |
+
+[Prepare and refresh an offline Grype database](deployment.md#offline-artifact-scanning)
 
 ### TLS
 

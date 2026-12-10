@@ -282,6 +282,16 @@ package signatures still require the publisher's key.
 See [architecture](page/docs/architecture.md) for the bundle format and
 [security](page/docs/security.md) for the trust model.
 
+### SBOMs and vulnerability reports
+
+The high side can generate Syft software bills of materials (SBOMs) for mirrored
+files and resolved container images. Enable `ARTIGATE_SCAN_ARTIFACTS=on` after
+importing a Grype vulnerability database. When you import an updated database,
+the worker automatically checks saved SBOMs for newly disclosed vulnerabilities.
+Open **Security** at `/reports/` to look up a CVE, inspect an artifact's current
+findings and report history, or check database freshness.
+[Offline scanner setup](page/docs/deployment.md#offline-artifact-scanning)
+
 ### Scheduling, estimates, and bandwidth
 
 The low-side dashboard can turn a collection specification into a recurring

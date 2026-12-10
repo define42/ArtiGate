@@ -602,9 +602,11 @@ func (s *HighServer) uploadsDetail(spec string) (UIDetail, error) {
 		{Label: "Modified", Value: st.ModTime().UTC().Format(time.RFC3339)},
 		{Label: "Download", Value: "/" + uploadsFileRel(folder, name), Mono: true},
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(name, uploadsFileRel(folder, name), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	downloads := []UIDownload{{Label: name, URL: "/" + uploadsFileRel(folder, name)}}
-	return UIDetail{Title: name, Subtitle: "uploads/" + folder, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: "uploads/" + folder, Fields: fields, Downloads: downloads, Security: security}, nil
 }

@@ -784,14 +784,16 @@ func (s *HighServer) nugetDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Package size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(path.Base(rel), rel, sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	idl, verl := strings.ToLower(id), strings.ToLower(version)
 	dl := "/nuget/v3-flatcontainer/" + idl + "/" + verl + "/" + idl + "." + verl + ".nupkg"
 	fields = append(fields, UIDetailField{Label: "Feed path", Value: dl, Mono: true})
 	downloads := []UIDownload{{Label: idl + "." + verl + ".nupkg", URL: dl}}
-	return UIDetail{Title: st.ID, Subtitle: st.Version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: st.ID, Subtitle: st.Version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

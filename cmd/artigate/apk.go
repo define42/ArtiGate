@@ -736,7 +736,8 @@ func (s *HighServer) apkPackageDetail(mirror string, p ApkPackage) UIDetail {
 	)
 	rel := apkFileRel(mirror, p.Branch, p.Repository, p.Arch, p.Filename)
 	downloads := []UIDownload{{Label: p.Filename, URL: "/" + rel}}
-	return UIDetail{Title: p.Name, Subtitle: p.Version, Fields: fields, Downloads: downloads}
+	security := []UIDownload{securityLink(p.Filename, rel, p.SHA256)}
+	return UIDetail{Title: p.Name, Subtitle: p.Version, Fields: fields, Downloads: downloads, Security: security}
 }
 
 // apkStanzaField extracts one single-letter field from a stanza.

@@ -94,6 +94,9 @@ type AptSuite struct {
 	Name          string   `json:"name"`
 	Components    []string `json:"components"`
 	Architectures []string `json:"architectures"`
+	// Release metadata captured at collection time from an authenticated distribution archive.
+	ReleaseDistro  string `json:"release_distro,omitempty"`
+	ReleaseVersion string `json:"release_version,omitempty"`
 }
 
 type AptPackage struct {
@@ -308,9 +311,6 @@ func (s *LowServer) mirrorAptRepo(ctx context.Context, cfg aptMirrorConfig, stag
 	seenFile := map[string]bool{}
 
 	for _, suite := range cfg.Suites {
-		mirror.Suites = append(mirror.Suites, AptSuite{
-			Name: suite, Components: cfg.Components, Architectures: cfg.Architectures,
-		})
 		distBase := base + "/dists/" + suite
 
 		emitProgress(ctx, "→ %s %s: fetching Release and Packages indexes…", cfg.Name, suite)
@@ -322,6 +322,11 @@ func (s *LowServer) mirrorAptRepo(ctx context.Context, cfg aptMirrorConfig, stag
 		if len(stanzas) == 0 {
 			return AptMirror{}, nil, fmt.Errorf("suite %s: empty Release file", suite)
 		}
+		distro := aptReleaseScanDistro(base, cfg.SignedBy, stanzas[0])
+		mirror.Suites = append(mirror.Suites, AptSuite{
+			Name: suite, Components: cfg.Components, Architectures: cfg.Architectures,
+			ReleaseDistro: distro.ID, ReleaseVersion: distro.Version,
+		})
 		checksums := releaseIndexChecksums(stanzas[0])
 
 		for _, comp := range cfg.Components {
@@ -1293,6 +1298,7 @@ func mergeAptSuites(a, b []AptSuite) []AptSuite {
 		if i, ok := byName[s.Name]; ok {
 			out[i].Components = unionStrings(out[i].Components, s.Components)
 			out[i].Architectures = unionStrings(out[i].Architectures, s.Architectures)
+			out[i].ReleaseDistro, out[i].ReleaseVersion = s.ReleaseDistro, s.ReleaseVersion
 		} else {
 			byName[s.Name] = len(out)
 			out = append(out, s)
@@ -1648,7 +1654,7 @@ func (s *HighServer) aptDetail(spec string) (UIDetail, error) {
 		return UIDetail{}, errors.New("mirror not found")
 	}
 	var fileFields []UIDetailField
-	var downloads []UIDownload
+	var downloads, security []UIDownload
 	for _, p := range mirror.Packages {
 		if p.Suite != suite || p.Component != comp || p.Package != pkgName || p.Version != version {
 			continue
@@ -1658,6 +1664,7 @@ func (s *HighServer) aptDetail(spec string) (UIDetail, error) {
 			UIDetailField{Label: "Size", Value: formatBytes(p.Size)},
 			UIDetailField{Label: "SHA-256", Value: p.SHA256, Mono: true},
 			UIDetailField{Label: "Path", Value: "/apt/" + mirrorName + "/" + p.Filename, Mono: true})
+		security = append(security, securityLink(path.Base(p.Filename), aptFileRel(mirrorName, p.Filename), p.SHA256))
 		downloads = append(downloads, UIDownload{Label: path.Base(p.Filename), URL: "/apt/" + mirrorName + "/" + p.Filename})
 	}
 	if len(fileFields) == 0 {
@@ -1671,5 +1678,5 @@ func (s *HighServer) aptDetail(spec string) (UIDetail, error) {
 		{Label: "Version", Value: version, Mono: true},
 	}
 	fields = append(fields, fileFields...)
-	return UIDetail{Title: pkgName, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: pkgName, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }

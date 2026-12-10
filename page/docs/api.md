@@ -922,6 +922,27 @@ The body is capped at 64 GiB before it enters the normal verification pipeline. 
 
 ---
 
+### Artifact security reports
+
+These read-only high-side routes support `GET` and `HEAD`. Use a bundle's index or a link from the dashboard to obtain the subject key for a particular artifact.
+
+| URL | Result |
+|---|---|
+| `/reports/` | Security dashboard with scanner and database status |
+| `/reports/?q=<query>` | Search results for a CVE identifier, artifact name, digest or bundle |
+| `/reports/artifact?sha256=<artifact-digest>` or `/reports/artifact?subject=<subject>` | Artifact lookup by SHA-256 or mirror-relative path/container reference |
+| `/reports/artifact?bundle=<bundle-id>&key=<subject-key>` | One artifact's status, inventory coverage, component and vulnerability summaries, plus report history |
+| `/reports/<bundle-id>/index.json` | Bundle inventory, optional verified package or distribution context for each artifact, and URLs for its reports |
+| `/reports/<bundle-id>/<subject-key>/sbom.syft.json` | Syft inventory of the verified artifact |
+| `/reports/<bundle-id>/<subject-key>/grype.json` | Latest successfully published Grype report |
+| `/reports/<bundle-id>/<subject-key>/history/<report-sha256>.json` | Immutable historical Grype report |
+
+This command retrieves a bundle inventory from the Compose high side.
+
+```bash
+curl -fsS http://localhost:8081/reports/go-bundle-000001/index.json
+```
+
 ### Serving endpoints
 
 Each ecosystem owns a URL prefix. Point clients at the high-side base URL; see the per-ecosystem pages for full client configuration.

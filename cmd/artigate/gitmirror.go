@@ -1395,7 +1395,9 @@ func (s *HighServer) gitDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Pack size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(packBase+".pack", gitPackRel(name, gitPackTrailerFromBase(packBase)), sum)}
 		fields = append(fields, UIDetailField{Label: "Pack SHA-256", Value: sum, Mono: true})
 	}
 	downloads := []UIDownload{{Label: packBase + ".pack", URL: packURL}}
@@ -1405,6 +1407,7 @@ func (s *HighServer) gitDetail(spec string) (UIDetail, error) {
 		Fields:    fields,
 		CloneURL:  "git/" + name + ".git",
 		Downloads: downloads,
+		Security:  security,
 	}, nil
 }
 

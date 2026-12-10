@@ -64,6 +64,7 @@ const (
 )
 
 type HighConfig struct {
+	ScanArtifacts  bool
 	Listen         string
 	Root           string
 	Landing        string
@@ -103,6 +104,7 @@ type HighState struct {
 }
 
 type HighServer struct {
+	security    artifactSecurityState
 	cfg         HighConfig
 	publicKey   ed25519.PublicKey
 	downloadDir string
@@ -174,7 +176,7 @@ func applyHighEnvConfig(cfg *HighConfig) {
 	cfg.AllowRemoteAdmin = allowRemoteAdmin
 }
 
-func runHigh(args []string) {
+func parseHighFlags(args []string) HighConfig {
 	fs := flag.NewFlagSet("high", flag.ExitOnError)
 	cfg := HighConfig{}
 	fs.StringVar(&cfg.Listen, "listen", ":8080", "HTTP listen address")
@@ -187,7 +189,17 @@ func runHigh(args []string) {
 	fs.StringVar(&cfg.RpmGPGKey, "rpm-gpg-key", "", "GPG key id used to sign regenerated RPM repositories (repomd.xml.asc); unset serves them unsigned")
 	fs.StringVar(&cfg.ApkRSAKey, "apk-rsa-key", "", "PEM RSA private key path used to sign regenerated Alpine APKINDEX files; unset serves them unsigned")
 	fs.StringVar(&cfg.ApkKeyName, "apk-key-name", "artigate.rsa.pub", "filename Alpine clients install the APK signing public key under (/etc/apk/keys/<name>)")
+	scanDefault, err := parseOnOff(os.Getenv("ARTIGATE_SCAN_ARTIFACTS"))
+	if err != nil {
+		log.Fatalf("ARTIGATE_SCAN_ARTIFACTS: %v", err)
+	}
+	fs.BoolVar(&cfg.ScanArtifacts, "scan-artifacts", scanDefault, "scan imported artifacts with Syft and refresh Grype findings when the local database changes")
 	_ = fs.Parse(args)
+	return cfg
+}
+
+func runHigh(args []string) {
+	cfg := parseHighFlags(args)
 	// Identity first, before anything can fatal: on an air-gapped box the log
 	// is often the only place an operator can read what this binary is.
 	log.Printf("artigate high %s", versionSummary())
@@ -209,6 +221,8 @@ func runHigh(args []string) {
 	if cfg.ImportInterval > 0 {
 		go hs.importLoop(ctx)
 	}
+	stopSecurity := hs.startArtifactSecurity(ctx)
+	defer stopSecurity()
 	hs.startSFTPPoller(ctx)
 
 	tc, err := tlsConfigFromEnv()
@@ -338,7 +352,7 @@ func (s *HighServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// request; anything unclaimed is not found. The ecosystems get a look in
 	// registry order, which is what makes that order load-bearing (hf before
 	// containers; see ecosystems).
-	if s.serveHighAdmin(w, r) || s.serveDiode(w, r) {
+	if s.serveHighAdmin(w, r) || s.serveDiode(w, r) || s.serveScanReports(w, r) {
 		return
 	}
 	for _, e := range ecosystems() {
@@ -1027,6 +1041,9 @@ func (s *HighServer) importBundleFromDirLockedWithSync(bundleDir, stream, bundle
 
 	if err := extractAndVerifyTarGz(archivePath, staging, manifest.Files); err != nil {
 		return BundleManifest{}, classifyExtractError(err)
+	}
+	if err := s.enqueueScan(staging, manifest); err != nil {
+		return BundleManifest{}, fmt.Errorf("snapshot %s for scanning: %w", bundleID, err)
 	}
 	if err := s.installVerifiedBundleWithSync(staging, manifest, syncDir); err != nil {
 		return BundleManifest{}, err

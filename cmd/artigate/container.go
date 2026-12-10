@@ -2666,7 +2666,60 @@ func (s *HighServer) containerDetail(spec string) (UIDetail, error) {
 		CopyRef:            name + refSuffix(img),
 		Layers:             s.containerImageLayers(img),
 		ContainerDiscovery: &discovery,
+		Security:           s.containerSecurityLinks(repo, img),
 	}, nil
+}
+
+func (s *HighServer) containerSecurityLinks(repo ContainerRepo, img ContainerImage) []UIDownload {
+	opaque := isContainerIndexType(img.MediaType)
+	if !opaque {
+		body, err := readFileLimit(s.containerBlobPath(img.Digest), maxServedManifestBytes)
+		var manifest ociManifest
+		if err == nil && json.Unmarshal(body, &manifest) == nil {
+			opaque = isContainerArtifactDocument(manifest, img.MediaType)
+		}
+	}
+	var links []UIDownload
+	if !opaque {
+		links = append(links, securityLink("Image", containerScanSubject(repo, img), img.Digest))
+	}
+	seen := map[string]bool{}
+	containerRawScanSubjects(img, opaque, func(label, digest string) {
+		if !seen[digest] {
+			links = append(links, securityLink(label+" "+shortDigest(digest), containerBlobRel(digest), digest))
+			seen[digest] = true
+		}
+	})
+	return links
+}
+
+// A layer can also be the payload of an opaque artifact. Keep its file
+// report discoverable alongside the report for the assembled image.
+func containerRawScanSubjects(img ContainerImage, opaque bool, visit func(label, digest string)) {
+	if opaque {
+		visit("Manifest", img.Digest)
+		visitScanPayloads(img.Blobs, visit)
+	}
+	if img.Index != nil {
+		visit("Index", img.Index.Digest)
+	}
+	for _, artifact := range img.Artifacts {
+		if artifact.Digest != img.Digest {
+			visit("Attachment", artifact.Digest)
+			visitScanPayloads(artifact.Blobs, visit)
+		}
+		for _, child := range artifact.Manifests {
+			visit("Child manifest", child.Digest)
+		}
+	}
+}
+
+func visitScanPayloads(blobs []ContainerBlob, visit func(label, digest string)) {
+	// Opaque artifacts may omit their config; the flattened list alone does
+	// not distinguish it from the first layer.
+	for _, blob := range blobs {
+		visit("Blob", blob.Digest)
+	}
 }
 
 // containerDetailFields builds the detail panel's field list for one image.

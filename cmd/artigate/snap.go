@@ -795,7 +795,7 @@ func (s *HighServer) snapDetail(spec string) (UIDetail, error) {
 		{Label: st.Filename, URL: "/snap/files/" + name + "/" + st.Filename},
 		{Label: assertName, URL: "/snap/files/" + name + "/" + assertName},
 	}
-	return UIDetail{Title: name, Subtitle: "revision " + revStr, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: "revision " + revStr, Fields: fields, Downloads: downloads, Security: s.localDownloadSecurity(downloads)}, nil
 }
 
 // -----------------------------------------------------------------------------

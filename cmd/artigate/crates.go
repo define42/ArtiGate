@@ -477,7 +477,9 @@ func (s *HighServer) cratesDetail(spec string) (UIDetail, error) {
 		{Label: "Version", Value: version, Mono: true},
 		{Label: "Archive size", Value: formatBytes(st.Size())},
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(name+"-"+version+".crate", crateFileRel(name, version), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	dl := "/crates/dl/" + name + "/" + version + "/download"
@@ -486,7 +488,7 @@ func (s *HighServer) cratesDetail(spec string) (UIDetail, error) {
 		UIDetailField{Label: "Download path", Value: dl, Mono: true},
 	)
 	downloads := []UIDownload{{Label: name + "-" + version + ".crate", URL: dl}}
-	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

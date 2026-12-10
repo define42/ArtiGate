@@ -1052,7 +1052,9 @@ func (s *HighServer) npmDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(tarball); err == nil {
 		fields = append(fields, UIDetailField{Label: "Tarball size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(tarball); err == nil {
+		security = []UIDownload{securityLink(st.Filename, path.Join("npm", "packages", name, st.Filename), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	fields = append(fields,
@@ -1060,7 +1062,7 @@ func (s *HighServer) npmDetail(spec string) (UIDetail, error) {
 		UIDetailField{Label: "Registry path", Value: "/npm/" + name + "/-/" + st.Filename, Mono: true},
 	)
 	downloads := []UIDownload{{Label: st.Filename, URL: "/npm/" + name + "/-/" + st.Filename}}
-	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // npmManifestFields extracts the human-facing bits of an embedded package.json

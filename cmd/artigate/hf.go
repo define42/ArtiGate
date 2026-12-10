@@ -2142,6 +2142,14 @@ func (s *HighServer) hfDetail(spec string) (UIDetail, error) {
 	return UIDetail{}, errors.New("variant not found")
 }
 
+func hfVariantSecurity(v HFVariant) []UIDownload {
+	links := []UIDownload{securityLink("Manifest", hfBlobRel(v.Digest), v.Digest)}
+	if blob, ok := hfModelBlob(v); ok {
+		links = append(links, securityLink("Model file", hfBlobRel(blob.Digest), blob.Digest))
+	}
+	return links
+}
+
 // hfVariantDetail describes one GGUF variant.
 func (s *HighServer) hfVariantDetail(name string, v HFVariant) UIDetail {
 	fields := []UIDetailField{
@@ -2177,6 +2185,7 @@ func (s *HighServer) hfVariantDetail(name string, v HFVariant) UIDetail {
 		Fields:    fields,
 		CopyRef:   name + ":" + v.Tag,
 		Downloads: downloads,
+		Security:  hfVariantSecurity(v),
 	}
 }
 
@@ -2210,7 +2219,11 @@ func (s *HighServer) hfRepoDetail(idx HFRepoIndex, ref string) (UIDetail, bool) 
 	if subtitle == "" {
 		subtitle = shortCommit(snap.Revision)
 	}
-	return UIDetail{Title: name, Subtitle: subtitle, Fields: fields}, true
+	links := make([]UIDownload, 0, len(snap.Files))
+	for _, f := range snap.Files {
+		links = append(links, securityLink(f.Path, hfScanFileSubject(name, snap.Revision, f.Path), f.SHA256))
+	}
+	return UIDetail{Title: name, Subtitle: subtitle, Fields: fields, Security: links}, true
 }
 
 // findHFRepoSnapshot resolves a dashboard version label — a ref name, a full

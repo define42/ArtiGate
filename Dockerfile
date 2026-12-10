@@ -26,6 +26,9 @@ ARG VERSION=
 # CGO is disabled to produce a fully static binary that runs on any base image.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/artigate ./cmd/artigate
 
+FROM ghcr.io/anchore/syft:v1.57.2 AS syft
+FROM ghcr.io/anchore/grype:v0.122.1 AS grype
+
 # -----------------------------------------------------------------------------
 # Runtime stage.
 #
@@ -51,6 +54,8 @@ RUN apk add --no-cache git ca-certificates openssh-client python3 py3-pip maven 
     && adduser -S -G artigate -h /home/artigate artigate
 
 COPY --from=build /out/artigate /usr/local/bin/artigate
+COPY --from=syft /syft /usr/local/bin/syft
+COPY --from=grype /grype /usr/local/bin/grype
 
 # Writable locations for the Go module cache and ArtiGate working directories.
 ENV HOME=/home/artigate \

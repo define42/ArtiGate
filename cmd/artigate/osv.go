@@ -612,7 +612,8 @@ func (s *HighServer) osvDetail(spec string) (UIDetail, error) {
 		})
 	}
 	downloads := []UIDownload{{Label: "all.zip", URL: dl}}
-	return UIDetail{Title: st.Ecosystem, Subtitle: strconv.Itoa(st.Advisories) + " advisories", Fields: fields, Downloads: downloads}, nil
+	security := []UIDownload{securityLink("all.zip", osvDBRel(st.Ecosystem), st.SHA256)}
+	return UIDetail{Title: st.Ecosystem, Subtitle: strconv.Itoa(st.Advisories) + " advisories", Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

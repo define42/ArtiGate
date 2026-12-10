@@ -108,6 +108,7 @@ interface Detail {
   // Direct-download buttons for the artifact's files (empty for leaves that
   // are not plain files, like container images).
   downloads?: DownloadLink[];
+  security?: DownloadLink[];
   // Container build-history breakdown, shown in a box below the detail panel.
   layers?: ImageLayer[];
 }
@@ -422,12 +423,13 @@ function leafNode(node: TreeNode, eco: View): HTMLElement {
 }
 
 function renderDetail(detail: Detail): void {
-  const panel = byId("detail");
-  panel.textContent = "";
+  const host = byId("detail");
+  host.textContent = "";
+  const panel = document.createElement("section");
 
   const title = document.createElement("h3");
   title.textContent = detail.title;
-  panel.appendChild(title);
+  host.appendChild(title);
 
   if (detail.subtitle) {
     const sub = document.createElement("div");
@@ -482,7 +484,58 @@ function renderDetail(detail: Detail): void {
     panel.appendChild(pre);
   }
 
+  addDetailTabs(host, panel, detail.security ?? []);
   renderLayers(detail.layers ?? []);
+}
+
+// A security tab opens only the selected artifact report. Other files in a
+// multi-file release remain available without fetching their reports eagerly.
+function addDetailTabs(host: HTMLElement, metadata: HTMLElement, links: DownloadLink[]): void {
+  if (links.length === 0) {
+    host.appendChild(metadata);
+    return;
+  }
+  const nav = document.createElement("nav");
+  nav.className = "artifact-tabs";
+  nav.setAttribute("aria-label", "Artifact views");
+  const info = document.createElement("button"), security = document.createElement("button");
+  info.type = security.type = "button";
+  info.textContent = "Details";
+  security.textContent = "Security";
+  for (const button of [info, security]) nav.appendChild(button);
+  const section = document.createElement("section");
+  section.className = "artifact-security";
+  const toggle = (open: boolean) => {
+    info.setAttribute("aria-pressed", String(!open));
+    security.setAttribute("aria-pressed", String(open));
+    metadata.hidden = open;
+    section.hidden = !open;
+    if (open && section.childElementCount === 0) fillSecurityTab(section, links);
+  };
+  info.onclick = () => toggle(false);
+  security.onclick = () => toggle(true);
+  toggle(false);
+  host.append(nav, metadata, section);
+}
+
+function fillSecurityTab(section: HTMLElement, links: DownloadLink[]): void {
+  const selector = document.createElement("select");
+  selector.setAttribute("aria-label", "Artifact file");
+  if (links.length > 1) {
+    for (const item of links) selector.add(new Option(item.label, item.url));
+    section.appendChild(selector);
+  }
+  const full = document.createElement("a");
+  full.textContent = "Open full security report";
+  const frame = document.createElement("iframe");
+  frame.title = "Artifact security report";
+  const select = (url: string) => {
+    full.href = url;
+    frame.src = url + "&embedded=1";
+  };
+  select(links[0].url);
+  selector.onchange = () => select(selector.value);
+  section.append(full, frame);
 }
 
 // renderLayers fills the box below the detail panel with a container image's

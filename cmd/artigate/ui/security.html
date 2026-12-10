@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security · ArtiGate</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #0f1115; color: #e6e6e6; }
+    body { max-width: 90rem; margin: auto; padding: 1.5rem; }
+    nav, form { display: flex; flex-wrap: wrap; align-items: baseline; gap: .8rem; }
+    nav { padding-bottom: 1rem; border-bottom: 1px solid #343943; }
+    h1 { font-size: 1.6rem; } h2 { font-size: 1.15rem; margin-top: 1.8rem; }
+    a { color: #8eddb7; } small, .muted { color: #b2b9c6; }
+    input, button { font: inherit; border: 1px solid #505764; border-radius: .3rem; padding: .45rem .65rem; }
+    input { min-width: min(20rem,80%); background: #151a22; }
+    button { cursor: pointer; background: #205e44; color: white; }
+    .scroll { overflow-x: auto; } table { width: 100%; border-collapse: collapse; }
+    th,td { text-align: left; vertical-align: top; padding: .55rem .65rem; border-bottom: 1px solid #303541; }
+    th { color: #b2b9c6; font-size: .85rem; } code, td, h1, a { overflow-wrap: anywhere; }
+    td.count { text-align: right; font-variant-numeric: tabular-nums; } .pagination { margin: 1rem 0; }
+    dt { color: #b2b9c6; } dd { margin: .2rem 0 .8rem; } ul { line-height: 1.6; }
+  </style>
+</head>
+<body>
+{{if not .Embedded}}<nav aria-label="Repository"><a href="/">ArtiGate</a><a href="/reports/">Security</a></nav>{{end}}
+<main>
+{{if .Detail}}
+  <h1>{{.Detail.Artifact}}</h1>
+  <p>Security report · <strong>{{.Freshness}}</strong></p>
+  {{with .Detail}}
+  <dl>
+    <dt>SHA-256</dt><dd><code>{{.SHA256}}</code></dd>
+    <dt>Bundle</dt><dd><a href="/reports/{{.BundleID}}/index.json">{{.BundleID}}</a></dd>
+    <dt>Last scan</dt><dd>{{if .ScannedAt}}{{.ScannedAt}}{{else}}Unknown{{end}}</dd>
+    <dt>Grype database used</dt><dd>{{if .DBBuilt}}{{.DBBuilt}}{{if .DBSchema}} · schema {{.DBSchema}}{{end}}{{else}}Unknown{{end}}</dd>
+    <dt>Inventory coverage</dt><dd>{{.Coverage}}</dd>
+  </dl>
+  <p><a href="/reports/{{.BundleID}}/{{.Key}}/sbom.syft.json">Syft SBOM (JSON)</a> · <a href="/reports/{{.BundleID}}/{{.Key}}/grype.json">Grype report (JSON)</a></p>
+  <h2>Vulnerability findings ({{.Findings}} total)</h2>
+  {{if $.Advisory}}<p>Showing findings for <strong>{{$.Advisory}}</strong>. <a href="/reports/artifact?bundle={{.BundleID}}&amp;key={{.Key}}">View all findings</a>.</p>{{end}}
+  {{if .Matches}}
+    <p>{{template "counts" .}}</p>
+    <div class="scroll"><table><thead><tr><th>Vulnerability</th><th>Severity</th><th>Component</th><th>Installed version</th><th>Fix versions</th></tr></thead>
+    <tbody>{{range .Matches}}<tr><td><a href="/reports/?q={{.ID}}">{{.ID}}</a>{{range .Aliases}}<br><a href="/reports/?q={{.}}">{{.}}</a>{{end}}</td><td>{{.Severity}}</td><td>{{.Component}}</td><td>{{.Installed}}</td><td>{{range .Fixed}}{{.}}<br>{{else}}None reported{{end}}</td></tr>{{end}}</tbody></table></div>
+    {{if and (not $.Advisory) (lt (len .Matches) .Findings)}}<p>Showing {{len .Matches}} findings. The Grype JSON includes all {{.Findings}}.</p>{{end}}
+  {{else if $.Advisory}}<p>No matching finding in this report.</p>{{else if .Components}}<p>Grype reported no matches for the cataloged components using this database.</p>
+  {{else}}<p>Syft cataloged no components. Grype had no inventory to match.</p>{{end}}
+  <h2>Components ({{.Components}})</h2>
+  {{if .Packages}}<div class="scroll"><table><thead><tr><th>Name</th><th>Version</th><th>Type</th><th>Package URL</th></tr></thead>
+  <tbody>{{range .Packages}}<tr><td>{{.Name}}</td><td>{{.Version}}</td><td>{{.Type}}</td><td><code>{{.PURL}}</code></td></tr>{{end}}</tbody></table></div>
+  {{if lt (len .Packages) .Components}}<p>Showing {{len .Packages}} components. The Syft JSON includes all {{.Components}}.</p>{{end}}
+  {{else}}<p>No components cataloged.</p>{{end}}
+  {{end}}
+  <h2>Grype report history</h2>
+  {{if .History}}<ul>{{range .History}}<li><a href="/reports/{{$.Detail.BundleID}}/{{$.Detail.Key}}/history/{{.Name}}">{{.Modified.Format "2006-01-02 15:04:05 MST"}}</a> (file modified) {{if .Current}}· Current report{{end}}</li>{{end}}</ul>{{else}}<p>No archived reports are available.</p>{{end}}
+{{else}}
+  <h1>{{if .Lookup}}Artifact security{{else}}Security{{end}}</h1>
+  {{if .Lookup}}<p>{{if .Subject}}Subject <code>{{.Subject}}</code>{{end}} {{if .Digest}}SHA-256 <code>{{.Digest}}</code>{{end}}</p>{{end}}
+  <form method="get" action="/reports/"><label for="q">Find an artifact or vulnerability</label>
+    <input id="q" name="q" value="{{.Query}}" placeholder="CVE, package, path, bundle or SHA-256"><button type="submit">Search</button></form>
+  <p>{{if not .Status.Enabled}}Scanning disabled.{{else if .Status.Database.Built.IsZero}}Installed Grype database unknown.{{else}}{{if not .Status.Known}}Grype database failed validation. {{end}}Installed Grype database built {{.Status.Database.Built.UTC.Format "2006-01-02 15:04 MST"}} ({{.Age}}){{if .Status.Database.Schema}} · schema {{.Status.Database.Schema}}{{end}}.{{end}}</p>
+  {{if .Rows}}
+    <h2>{{if .Lookup}}Matching reports{{else}}Scanned imports{{end}}</h2>
+    <p>Reports follow individual imports. Replaced and deleted artifacts retain their history.</p>
+    <div class="scroll"><table><thead><tr><th>Artifact</th><th>Components</th><th>Findings by severity</th><th>Last scan</th><th>Database status</th></tr></thead>
+    <tbody>{{range .Rows}}<tr><td><a href="/reports/artifact?bundle={{.BundleID}}&amp;key={{.Key}}{{if $.Advisory}}&amp;advisory={{$.Advisory}}{{end}}">{{.Artifact}}</a><br><small><a href="/reports/{{.BundleID}}/index.json">{{.BundleID}}</a><br><code>{{.SHA256}}</code></small></td>
+    <td class="count">{{.Components}}</td><td>{{if .Findings}}{{template "counts" .}}{{else if .Components}}0 matches{{else}}No components cataloged{{end}}<br><small>{{.Coverage}}</small></td><td>{{if .ScannedAt}}{{.ScannedAt}}{{else}}Unknown{{end}}</td><td>{{.Freshness}}</td></tr>{{end}}</tbody></table></div>
+  {{else if .Lookup}}<p>No SBOM recorded for this artifact. Its vulnerability status is unknown.</p>{{if and .Digest .Subject}}<p><a href="/reports/artifact?sha256={{.Digest}}">Look up all reports for these bytes</a></p>{{end}}
+  {{else if .Query}}<p>No indexed artifacts or vulnerabilities match this search.</p>
+  {{else}}<p>No scan reports have been indexed.</p>{{end}}
+  <p class="pagination">{{if .Previous}}<a href="{{.Previous}}">Previous page</a>{{end}} {{if .Next}}<a href="{{.Next}}">Next page</a>{{end}}</p>
+{{end}}
+</main></body></html>
+{{define "counts"}}Critical {{.Critical}} · High {{.High}} · Medium {{.Medium}} · Low {{.Low}} · Negligible {{.Negligible}} · Unknown {{.Unknown}}{{end}}

@@ -615,12 +615,14 @@ func (s *HighServer) cranDetail(spec string) (UIDetail, error) {
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Tarball size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(st.Filename, cranFileRel(st.Filename), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	fields = append(fields, UIDetailField{Label: "Repository path", Value: "/cran/src/contrib/" + st.Filename, Mono: true})
 	downloads := []UIDownload{{Label: st.Filename, URL: "/cran/src/contrib/" + st.Filename}}
-	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: name, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // -----------------------------------------------------------------------------

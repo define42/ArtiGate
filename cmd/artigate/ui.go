@@ -690,6 +690,7 @@ type UIDetail struct {
 	// (container images and full HF repository snapshots are consumed through
 	// their registry/Hub protocols instead).
 	Downloads []UIDownload `json:"downloads,omitempty"`
+	Security  []UIDownload `json:"security,omitempty"`
 	// Layers is a container image's build-history breakdown (the command each
 	// step ran, and the filesystem layer it produced), rendered as a box below
 	// the detail panel. Empty for non-container leaves.
@@ -817,14 +818,16 @@ func (s *HighServer) goDetail(spec string) (UIDetail, error) {
 	if st, err := os.Stat(filepath.Join(base, versionEsc+".zip")); err == nil {
 		fields = append(fields, UIDetailField{Label: "Zip size", Value: formatBytes(st.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(filepath.Join(base, versionEsc+".zip")); err == nil {
+		security = []UIDownload{securityLink(version+".zip", "go/"+moduleEsc+"/@v/"+versionEsc+".zip", sum)}
 		fields = append(fields, UIDetailField{Label: "Zip SHA-256", Value: sum, Mono: true})
 	}
 	fields = append(fields, UIDetailField{Label: "Proxy path", Value: "/go/" + moduleEsc + "/@v/" + versionEsc + ".zip", Mono: true})
 
 	goMod, _ := os.ReadFile(filepath.Join(base, versionEsc+".mod"))
 	downloads := []UIDownload{{Label: version + ".zip", URL: "/go/" + moduleEsc + "/@v/" + versionEsc + ".zip"}}
-	return UIDetail{Title: module, Subtitle: version, Fields: fields, GoMod: string(goMod), Downloads: downloads}, nil
+	return UIDetail{Title: module, Subtitle: version, Fields: fields, GoMod: string(goMod), Downloads: downloads, Security: security}, nil
 }
 
 func goInfoTime(infoPath string) string {
@@ -860,7 +863,9 @@ func (s *HighServer) pythonDetail(filename string) (UIDetail, error) {
 	}
 	// The wheel's digest comes from the same cache the /simple project pages
 	// use, so a wheel is hashed at most once across both endpoints.
+	var security []UIDownload
 	if sum, err := s.pythonFileDigest(filename); err == nil {
+		security = []UIDownload{securityLink(filename, "python/packages/"+filename, sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	title := project
@@ -868,7 +873,7 @@ func (s *HighServer) pythonDetail(filename string) (UIDetail, error) {
 		title = filename
 	}
 	downloads := []UIDownload{{Label: filename, URL: "/packages/" + filename}}
-	return UIDetail{Title: title, Subtitle: version, Fields: fields, Downloads: downloads}, nil
+	return UIDetail{Title: title, Subtitle: version, Fields: fields, Downloads: downloads, Security: security}, nil
 }
 
 // formatBytes renders a byte count in human-readable units.

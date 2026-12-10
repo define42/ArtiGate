@@ -1102,13 +1102,15 @@ func (s *HighServer) composerDetailFor(name string, rel composerStoredRelease) U
 	if fi, err := os.Stat(abs); err == nil {
 		fields = append(fields, UIDetailField{Label: "Zip size", Value: formatBytes(fi.Size())})
 	}
+	var security []UIDownload
 	if sum, err := s.detailDigests.get(abs); err == nil {
+		security = []UIDownload{securityLink(rel.stored.Filename, composerDistRel(name, rel.vnorm), sum)}
 		fields = append(fields, UIDetailField{Label: "SHA-256", Value: sum, Mono: true})
 	}
 	distPath := "/composer/dist/" + name + "/" + rel.stored.Filename
 	fields = append(fields, UIDetailField{Label: "Dist path", Value: distPath, Mono: true})
 	downloads := []UIDownload{{Label: rel.stored.Filename, URL: distPath}}
-	return UIDetail{Title: name, Subtitle: rel.stored.Version, Fields: fields, Downloads: downloads}
+	return UIDetail{Title: name, Subtitle: rel.stored.Version, Fields: fields, Downloads: downloads, Security: security}
 }
 
 // composerMetaFields renders the descriptive fields carried in the stored

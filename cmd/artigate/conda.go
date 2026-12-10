@@ -914,7 +914,8 @@ func (s *HighServer) condaDetailFor(mirror, subdir, filename string, entry conda
 	fields = append(fields, UIDetailField{Label: "SHA-256", Value: strings.ToLower(entry.SHA256), Mono: true})
 	dl := "/conda/" + mirror + "/" + subdir + "/" + filename
 	downloads := []UIDownload{{Label: filename, URL: dl}}
-	return UIDetail{Title: entry.Name, Subtitle: entry.Version + "-" + entry.Build, Fields: fields, Downloads: downloads}
+	security := []UIDownload{securityLink(filename, condaFileRel(mirror, subdir, filename), strings.ToLower(entry.SHA256))}
+	return UIDetail{Title: entry.Name, Subtitle: entry.Version + "-" + entry.Build, Fields: fields, Downloads: downloads, Security: security}
 }
 
 // condaDependsSummary shows the first few dependency edges with a count for
