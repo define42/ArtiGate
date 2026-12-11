@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -504,6 +505,60 @@ func TestRpmIndexFilterRoundTrip(t *testing.T) {
 	}
 	if res, err := ls.CollectRpm(t.Context(), req); err != nil || !res.Skipped {
 		t.Fatalf("identical snapshot should be skipped: %+v, err = %v", res, err)
+	}
+}
+
+func TestRpmSharedMetadataPath(t *testing.T) {
+	stage := t.TempDir()
+	body := []byte("<updates/>")
+	const href = "repodata/updates.xml"
+	file := ManifestFile{Path: rpmFileRel("code", href), SHA256: sha256Hex(body), Size: int64(len(body))}
+	src := filepath.Join(stage, file.Path)
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, src, body)
+	files := []ManifestFile{file, file}
+	data := []RpmData{{Type: "updateinfo", Href: href}, {Type: "vendor", Href: href}}
+	if err := addressRpmMetadata(stage, "code", files, data); err != nil {
+		t.Fatal(err)
+	}
+	want := "repodata/artigate/" + file.SHA256 + "/updates.xml"
+	for i := range files {
+		if data[i].Href != want || files[i].Path != rpmFileRel("code", want) {
+			t.Fatalf("entry %d: metadata %q, path %q", i, data[i].Href, files[i].Path)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, files[0].Path)); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("shared metadata = %q, %v", got, err)
+	}
+}
+
+func TestRpmMetadataStagingFailure(t *testing.T) {
+	up, _ := fakeRpmUpstream(t, false)
+	ls, _ := newRpmLowServer(t)
+	cfg := rpmMirrorConfig{Name: "code", BaseURL: up.URL + "/yumrepos/vscode"}
+	stage := t.TempDir()
+	// A file at the directory needed for digest paths must stop the mirror
+	// before it advertises any missing metadata or downloads packages.
+	blocker := filepath.Join(stage, rpmFileRel(cfg.Name, "repodata/artigate"))
+	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, blocker, []byte("existing"))
+	mirror, files, err := ls.mirrorRpmRepo(t.Context(), cfg, stage, []string{"x86_64"}, false, ls.priorFileCheck(streamRpm, false))
+	if err == nil || !strings.Contains(err.Error(), "stage metadata") || len(files) != 0 || len(mirror.Repodata) != 0 {
+		t.Fatalf("blocked destination: %+v, %v, %v", mirror, files, err)
+	}
+	if got, err := os.ReadFile(blocker); err != nil || string(got) != "existing" {
+		t.Fatalf("blocking file changed: %q, %v", got, err)
+	}
+}
+
+func TestRpmMissingStagedMetadata(t *testing.T) {
+	missing := ManifestFile{Path: rpmFileRel("code", "repodata/missing.xml"), SHA256: sha256Hex(nil)}
+	if err := addressRpmMetadata(t.TempDir(), "code", []ManifestFile{missing}, make([]RpmData, 1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing source: %v", err)
 	}
 }
 

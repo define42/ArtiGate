@@ -1,10 +1,21 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestExportMetadataRejectsUnencodableValue(t *testing.T) {
+	const key = "test/broken"
+	record, err := exportMetadataFor(key, make(chan string))
+	var unsupported *json.UnsupportedTypeError
+	if !errors.As(err, &unsupported) || !strings.Contains(err.Error(), key) || record != (ExportMetadata{}) {
+		t.Fatalf("want a keyed encoding error and no record, got %+v, %v", record, err)
+	}
+}
 
 func assertMetadataChanged(t *testing.T, store *ExportedStore, stream string, metadata []ExportMetadata, want bool) {
 	t.Helper()

@@ -90,6 +90,68 @@ func TestHighServerCommittedQuarantineCleanup(t *testing.T) {
 	}
 }
 
+func TestHighServerQuarantineDuplicateMoveRetry(t *testing.T) {
+	t.Parallel()
+	pub, priv := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	writeSignedStreamBundle(t, hs.cfg.Landing, priv, streamGo, 1, 0)
+	mustImportNext(t, hs)
+
+	// Simulate a stranded signature and a temporarily unavailable destination.
+	name := bundleIDFor(streamGo, 1) + ".manifest.json.sig"
+	leftover := filepath.Join(hs.cfg.Quarantine, name)
+	if err := os.Rename(filepath.Join(hs.cfg.Landing, "imported", name), leftover); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(hs.cfg.Landing, "duplicates", name)
+	mustMkdir(t, dest)
+	writeFile(t, filepath.Join(dest, "block"), []byte("block"))
+	writeSignedStreamBundle(t, hs.cfg.Landing, priv, streamPython, 1, 0)
+	mustImportNext(t, hs)
+	if hs.importedSequence(streamPython) != 1 || !fileExists(leftover) {
+		t.Fatal("failed cleanup must leave the signature and allow other streams to import")
+	}
+
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatal(err)
+	}
+	mustImportNext(t, hs)
+	if fileExists(leftover) || !fileExists(dest) {
+		t.Fatal("next pass did not finish moving the signature to duplicates")
+	}
+}
+
+func TestHighServerQuarantineRejectionRetry(t *testing.T) {
+	t.Parallel()
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	id := bundleIDFor("unknown", 1)
+	name := id + ".tar.gz"
+	source := filepath.Join(hs.cfg.Quarantine, name)
+	writeFile(t, source, []byte("unsupported stream"))
+	unrelated := source + ".writing"
+	writeFile(t, unrelated, []byte("unfinished"))
+	dest := filepath.Join(hs.cfg.Root, "rejected", name)
+	mustMkdir(t, dest)
+	writeFile(t, filepath.Join(dest, "block"), []byte("block"))
+
+	_, err := hs.ImportNext()
+	var moveErr *os.LinkError
+	if !errors.As(err, &moveErr) || moveErr.Old != source || !fileExists(source) {
+		t.Fatalf("expected the quarantine move failure to reach the caller, got %v", err)
+	}
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatal(err)
+	}
+	mustImportNext(t, hs)
+	if fileExists(source) || !fileExists(dest) || !fileExists(filepath.Join(hs.cfg.Root, "rejected", id+".reason.txt")) {
+		t.Fatal("retry did not move the unsupported archive and record its rejection")
+	}
+	if !fileExists(unrelated) {
+		t.Fatal("quarantine sweep moved a file with an unrecognized suffix")
+	}
+}
+
 func TestHighServerQuarantineMoveRetries(t *testing.T) {
 	for _, suffix := range []string{".manifest.json", ".manifest.json.sig"} {
 		t.Run(suffix, func(t *testing.T) {
