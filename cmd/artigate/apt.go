@@ -293,10 +293,47 @@ func (s *LowServer) CollectApt(ctx context.Context, req AptCollectRequest) (Expo
 		return ExportResult{}, errors.New("apt mirror produced no packages")
 	}
 
+	metadata, err := aptExportMetadata(mirrors)
+	if err != nil {
+		return ExportResult{}, err
+	}
 	emitProgress(ctx, "Packing %d file(s) into a signed bundle…", len(files))
 	return s.exportIfNew(ctx, streamApt, stageRoot, files, req.Force, func(seq int64) (ExportResult, error) {
 		return s.writeAptBundle(ctx, seq, stageRoot, files, mirrors)
-	})
+	}, metadata...)
+}
+
+// Match mergeAptMirror's keys: suites and selections accumulate, while each
+// (suite, filename) keeps its last stanza. A subset collect must not invalidate
+// the other suites, even when they all reference the same pool files.
+func aptExportMetadata(mirrors []AptMirror) ([]ExportMetadata, error) {
+	records := make(map[string]any)
+	for _, mirror := range mirrors {
+		records[mirror.Name] = mirror.URI
+		for _, suite := range mirror.Suites {
+			key := mirror.Name + "/" + suite.Name
+			records[key] = [2]string{suite.ReleaseDistro, suite.ReleaseVersion}
+			for _, component := range suite.Components {
+				records[key+"/component/"+component] = true
+			}
+			for _, arch := range suite.Architectures {
+				records[key+"/arch/"+arch] = true
+			}
+		}
+		for i := range mirror.Packages {
+			pkg := &mirror.Packages[i]
+			records[mirror.Name+"/"+pkg.Suite+"/package/"+pkg.Filename] = pkg
+		}
+	}
+	metadata := make([]ExportMetadata, 0, len(records))
+	for key, value := range records {
+		m, err := exportMetadataFor(key, value)
+		if err != nil {
+			return nil, err
+		}
+		metadata = append(metadata, m)
+	}
+	return metadata, nil
 }
 
 // mirrorAptRepo downloads and verifies the Release, indexes, and every .deb of

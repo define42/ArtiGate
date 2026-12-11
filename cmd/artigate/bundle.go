@@ -227,6 +227,16 @@ func parseBundleName(name string) (stream string, seq int64, ok bool) {
 	return m[1], n, true
 }
 
+// parseBundleArtifactName also recognizes an archive or signature left behind
+// after its manifest was moved.
+func parseBundleArtifactName(name string) (stream string, seq int64, ok bool) {
+	base := bundleBaseName(name)
+	if base == name {
+		return "", 0, false
+	}
+	return parseBundleName(base + ".manifest.json")
+}
+
 // bundleIDForSequence is a convenience for the "go" stream (its ids match the
 // pre-multi-stream scheme, easing migration).
 func bundleIDForSequence(seq int64) string { return bundleIDFor(streamGo, seq) }
@@ -264,6 +274,10 @@ func bundleSizeInDir(dir, bundleID string) int64 {
 // findBundleStreams groups the manifest files in dir by stream, returning each
 // stream's sorted sequence numbers.
 func findBundleStreams(dir string) (map[string][]int64, error) {
+	return findBundleSequences(dir, parseBundleName)
+}
+
+func findBundleSequences(dir string, parse func(string) (string, int64, bool)) (map[string][]int64, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string][]int64{}, nil
@@ -276,7 +290,7 @@ func findBundleStreams(dir string) (map[string][]int64, error) {
 		if e.IsDir() {
 			continue
 		}
-		if stream, seq, ok := parseBundleName(e.Name()); ok {
+		if stream, seq, ok := parse(e.Name()); ok {
 			if seen[stream] == nil {
 				seen[stream] = map[int64]bool{}
 			}

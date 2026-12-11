@@ -634,7 +634,9 @@ func recoveryValidDigest(value string) bool {
 }
 
 func recoveryValidatePath(name string) error {
-	if len(name) > 4096 || strings.ContainsAny(name, "\x00:\r\n") {
+	// A colon can be part of an uploaded Linux filename (e.g. a timestamp).
+	// Check local path rules before converting any archive name for disk use.
+	if len(name) > 4096 || strings.ContainsAny(name, "\x00\r\n") || !filepath.IsLocal(filepath.FromSlash(name)) {
 		return fmt.Errorf("invalid recovery path %q", name)
 	}
 	if err := validateRelPath(name); err != nil {

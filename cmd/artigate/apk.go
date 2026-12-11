@@ -657,6 +657,9 @@ func (s *HighServer) readApkMirrorIndex(mirror string) (ApkMirror, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return ApkMirror{}, err
 	}
+	if m.Name != mirror {
+		return ApkMirror{}, fmt.Errorf("APK mirror %q has mismatched index identity %q", mirror, m.Name)
+	}
 	return m, nil
 }
 
@@ -813,12 +816,13 @@ func (s *HighServer) mergeApkMirror(m ApkMirror) (ApkMirror, error) {
 	if !safeJoin(s.apkDir(), idxPath) {
 		return ApkMirror{}, fmt.Errorf("unsafe mirror name %q", m.Name)
 	}
+	// Only a missing index means a first import. A failed read must leave
+	// the previous catalog intact and the delta eligible for retry.
 	merged := m
-	if b, err := os.ReadFile(idxPath); err == nil {
-		var prev ApkMirror
-		if json.Unmarshal(b, &prev) == nil && prev.Name == m.Name {
-			merged = mergeApkMirrors(prev, m)
-		}
+	if prev, err := s.readApkMirrorIndex(m.Name); err == nil {
+		merged = mergeApkMirrors(prev, m)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ApkMirror{}, fmt.Errorf("read APK mirror %s: %w", m.Name, err)
 	}
 	if err := writeJSONAtomic(idxPath, merged, 0o644); err != nil {
 		return ApkMirror{}, err

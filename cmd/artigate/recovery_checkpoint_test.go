@@ -187,6 +187,39 @@ func checkpointTestUpload(t *testing.T, archive string, priv ed25519.PrivateKey,
 	})
 }
 
+func TestRecoveryRoundTripsTimestampedUpload(t *testing.T) {
+	t.Parallel()
+	ls, priv := newAptLowServer(t)
+	pub := priv.Public().(ed25519.PublicKey)
+	hs := newTestHighServer(t, pub)
+	const filename = "build-14:30.txt"
+	res := collectUpload(t, ls, "logs", []uploadPair{{filename, "build output"}})
+	importNextUploads(t, ls, hs, res.BundleID)
+	for _, kind := range []string{"backup", "checkpoint"} {
+		t.Run(kind, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), kind)
+			var artifact recoveryArtifact
+			var err error
+			if kind == "backup" {
+				artifact, err = createRecoveryBackup(t.Context(), "high", hs.cfg.Root, output)
+			} else {
+				artifact, err = createRecoveryCheckpoint(t.Context(), checkpointOptions{Root: ls.cfg.Root, Output: output, PrivateKey: priv})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(t.TempDir(), "receiver")
+			if _, err := restoreRecoveryArtifact(t.Context(), output, target, pub, artifact.Digest); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(target, "cache", "download", "uploads", "logs", filename))
+			if err != nil || string(got) != "build output" {
+				t.Fatalf("restored upload = %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestRecoveryCheckpointPreservesUnpublishedPart(t *testing.T) {
 	t.Parallel()
 	pub, priv := newTestKeys(t)

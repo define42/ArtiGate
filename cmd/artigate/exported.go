@@ -35,6 +35,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -51,6 +52,16 @@ type ExportedStore struct {
 type ExportMetadata struct {
 	Key    string
 	SHA256 string
+}
+
+// exportMetadataFor tracks the latest value of one record as published on the
+// high side. Callers use stable ordering for lists that represent sets.
+func exportMetadataFor(key string, value any) (ExportMetadata, error) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return ExportMetadata{}, fmt.Errorf("encode export metadata for %q: %w", key, err)
+	}
+	return ExportMetadata{Key: key, SHA256: sha256Hex(body)}, nil
 }
 
 // forwardedSchema is a pure key table. The primary key is ordered

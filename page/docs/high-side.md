@@ -49,6 +49,8 @@ When `--import-interval > 0` a background goroutine ticks on that interval and c
 1. **Sort stray bundles.** Every complete bundle in `--landing` is classified against that stream's next-expected sequence: a supported **future** bundle no more than 10,000 positions ahead moves to quarantine; an already-imported bundle moves to `<landing>/duplicates`; unsupported or excessively-future IDs move to `<root>/rejected`.
 2. **Drain each stream in order.** Starting at `last-imported + 1`, the importer looks in landing and quarantine, imports it, advances, and repeats until the next sequence is missing. A gap or failure in one stream never prevents the other supported streams from draining. A bundle that fails signature, manifest, or archive verification moves to `<root>/rejected` with a bounded reason file; operational failures remain in place for retry.
 
+If the importer cannot read a manifest or signature, it leaves the bundle in place. Restore read access and let the next pass retry it. If the sequence was already committed when a move to `imported` failed, a later pass moves any remaining quarantine files for that sequence to `duplicates`, releasing their share of the transport quota.
+
 Imports are **strictly consecutive within a stream**. The manifest carries a `previous_sequence` that must equal the high side's current last-imported sequence for that stream, so bundles cannot be skipped forward. A permanently missing bundle blocks its own stream forever but never the others.
 
 !!! tip

@@ -172,6 +172,10 @@ Set `"newest_only": false` to mirror **every** version present in the index.
 
 When the architecture filter or newest-only actually drops packages, ArtiGate rewrites the staged primary index so the served repository advertises **only** the kept packages: it keeps each retained `<package>` block **verbatim** (no metadata-field loss), rewrites the root `packages="N"` count, recompresses to match the original href extension, and updates both the manifest file entry and the primary `<data>` entry (checksums/open-checksums/sizes) so the bundle and the high side's regenerated `repomd.xml` stay consistent.
 
+After filtering, ArtiGate stores each metadata file under `repodata/artigate/<sha256>/<filename>`. The digest covers the final bytes sent to the high side. Changing filters can produce different files from the same upstream URL. Both copies remain available, and `repodata/repomd.xml` points clients to the active one. Switching back to a previously collected filter can therefore send a bundle containing only metadata and references to existing files.
+
+On upgrade, the first collect sends metadata files under the new paths. Package URLs stay the same. Clients and scripts should follow the `href` values in `repomd.xml`. Already signed bundles retain their original paths.
+
 !!! warning "Filtering cannot rewrite a zchunk-only primary index"
     Rewriting the primary requires recompressing it. If the primary index is offered **only** as `.zck` (zchunk), the rewrite fails with `cannot rewrite zchunk (.zck) index …`. The workaround is a filter that drops nothing: `"newest_only": false` plus an `architectures` list covering every arch in the repo.
 
@@ -212,7 +216,7 @@ A mirror named `epel9` therefore exposes:
 |---|---|
 | `/rpm/epel9/repodata/repomd.xml` | regenerated index entry point |
 | `/rpm/epel9/repodata/repomd.xml.asc` | detached signature (only when `--rpm-gpg-key` is set) |
-| `/rpm/epel9/repodata/<metadata>` | mirrored primary/filelists/other/… files |
+| `/rpm/epel9/repodata/artigate/<sha256>/<filename>` | mirrored primary/filelists/other/… files |
 | `/rpm/epel9/Packages/f/foo.rpm` | a package at its upstream `<location>` |
 
 ## Client `.repo` config

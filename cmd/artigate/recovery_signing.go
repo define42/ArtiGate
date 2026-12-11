@@ -93,7 +93,7 @@ func prepareRecoveryApk(ctx context.Context, hs *HighServer) error {
 		if !entry.IsDir() {
 			return fmt.Errorf("unexpected restored APK repository entry %q", entry.Name())
 		}
-		if err := prepareRecoveryApkMirror(hs, entry.Name()); err != nil {
+		if err := prepareRecoveryApkMirror(ctx, hs, entry.Name()); err != nil {
 			return err
 		}
 	}
@@ -105,13 +105,21 @@ func prepareRecoveryApk(ctx context.Context, hs *HighServer) error {
 	})
 }
 
-func prepareRecoveryApkMirror(hs *HighServer, name string) error {
+func prepareRecoveryApkMirror(ctx context.Context, hs *HighServer, name string) error {
 	mirror, err := hs.readApkMirrorIndex(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		// A checkpoint between the first content part and the final metadata
+		// bundle has only package files. Keep them for the final import, but
+		// never activate a published index we cannot regenerate and sign.
+		return walkRecoverySigningFiles(ctx, filepath.Join(hs.apkDir(), name), func(_, rel string) error {
+			if len(strings.Split(rel, "/")) != 4 || !strings.HasSuffix(rel, ".apk") {
+				return fmt.Errorf("restored APK mirror %s contains %s without index.json", name, rel)
+			}
+			return nil
+		})
+	}
 	if err != nil {
 		return fmt.Errorf("read restored APK mirror %s: %w", name, err)
-	}
-	if mirror.Name != name {
-		return fmt.Errorf("restored APK mirror %s has mismatched identity %q", name, mirror.Name)
 	}
 	seen := make(map[string]bool, len(mirror.Packages))
 	for _, pkg := range mirror.Packages {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,83 @@ import (
 	"testing"
 	"time"
 )
+
+func TestHighServerManifestReadRetry(t *testing.T) {
+	for _, suffix := range []string{".manifest.json", ".manifest.json.sig"} {
+		t.Run(suffix, func(t *testing.T) {
+			t.Parallel()
+			pub, priv := newTestKeys(t)
+			hs := newTestHighServer(t, pub)
+			id := bundleIDFor(streamGo, 1)
+			writeSignedBundle(t, hs.cfg.Landing, priv, 1, 0, []moduleSpec{{"example.com/pkg", "v1.0.0"}})
+			name := filepath.Join(hs.cfg.Landing, id+suffix)
+			if err := os.Chmod(name, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.ReadFile(name); err == nil {
+				t.Skip("process can read files regardless of permissions")
+			}
+			result, err := hs.ImportNext()
+			if !errors.Is(err, os.ErrPermission) || result.Imported || len(result.RejectedBundles) != 0 {
+				t.Fatalf("expected a retryable read failure, got %+v, %v", result, err)
+			}
+			if !bundleCompleteInDir(hs.cfg.Landing, id) {
+				t.Fatal("bundle left landing after a local read failure")
+			}
+			if err := os.Chmod(name, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !mustImportNext(t, hs).Imported || hs.importedSequence(streamGo) != 1 {
+				t.Fatal("bundle did not import after restoring permissions")
+			}
+		})
+	}
+}
+
+func TestHighServerCommittedQuarantineCleanup(t *testing.T) {
+	for i, suffix := range bundleSuffixes() {
+		t.Run(suffix, func(t *testing.T) {
+			t.Parallel()
+			pub, priv := newTestKeys(t)
+			hs := newTestHighServer(t, pub)
+			id := bundleIDFor(streamGo, 2)
+			writeSignedBundle(t, hs.cfg.Landing, priv, 2, 1, []moduleSpec{{"example.com/two", "v1.0.0"}})
+			mustImportNext(t, hs)
+			if !bundleCompleteInDir(hs.cfg.Quarantine, id) {
+				t.Fatal("future bundle missing from quarantine")
+			}
+			// Stop the post-commit move at each artifact, including the case
+			// where only a signature remains in quarantine.
+			blocked := filepath.Join(hs.cfg.Landing, "imported", id+suffix)
+			mustMkdir(t, blocked)
+			writeFile(t, filepath.Join(blocked, "block"), []byte("block"))
+			writeSignedBundle(t, hs.cfg.Landing, priv, 1, 0, []moduleSpec{{"example.com/one", "v1.0.0"}})
+			mustImportNext(t, hs)
+			if hs.importedSequence(streamGo) != 2 || !fileExists(filepath.Join(hs.cfg.Quarantine, id+suffix)) {
+				t.Fatal("expected a committed bundle with stranded artifacts")
+			}
+			if err := os.RemoveAll(blocked); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted, err := NewHighServer(hs.cfg, pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result := mustImportNext(t, restarted); result.Imported || len(result.RejectedBundles) > 0 {
+				t.Fatalf("already committed bundle was reprocessed: %+v", result)
+			}
+			for _, leftover := range bundleSuffixes()[i:] {
+				if !fileExists(filepath.Join(hs.cfg.Landing, "duplicates", id+leftover)) {
+					t.Errorf("missing duplicate %s%s", id, leftover)
+				}
+			}
+			if n, err := restarted.unverifiedTransportBytes(); err != nil || n != 0 {
+				t.Fatalf("unverified bytes after restart = %d, %v", n, err)
+			}
+		})
+	}
+}
 
 func TestHighServerQuarantineMoveRetries(t *testing.T) {
 	for _, suffix := range []string{".manifest.json", ".manifest.json.sig"} {

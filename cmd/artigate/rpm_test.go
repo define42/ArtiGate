@@ -353,6 +353,26 @@ func registerRpmRepoArches(t *testing.T, mux *http.ServeMux, prefix, pkg string,
 	serveRpmRepodata(t, mux, prefix, len(arches), pkgBlocks, flBlocks, olBlocks)
 }
 
+// rpmMetadataURL follows the published repomd.xml, as dnf and yum do.
+func rpmMetadataURL(t *testing.T, base, typ string) string {
+	t.Helper()
+	status, body := httpGet(t, base+"/repodata/repomd.xml")
+	if status != http.StatusOK {
+		t.Fatalf("fetch repomd.xml: HTTP %d", status)
+	}
+	var md rpmRepomd
+	if err := xml.Unmarshal([]byte(body), &md); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range md.Data {
+		if entry.Type == typ {
+			return base + "/" + entry.Location.Href
+		}
+	}
+	t.Fatalf("no %s in repomd.xml", typ)
+	return ""
+}
+
 // TestCollectRpmNewestOnly mirrors a repo that lists two versions of one package
 // with newest-only (the default): only the newest .rpm is bundled, and the
 // high side serves a primary index that advertises just that version. Importing
@@ -391,7 +411,7 @@ func TestCollectRpmNewestOnly(t *testing.T) {
 	defer srv.Close()
 	base := srv.URL + "/rpm/vscode"
 	// The served (regenerated) primary advertises only the newest version.
-	assertServed(t, base+"/repodata/primary.xml.gz", "")
+	assertServed(t, rpmMetadataURL(t, base, "primary"), "")
 	assertServed(t, base+"/Packages/code-1.101.2-1.x86_64.rpm", "FAKE-RPM-code-1.101.2-1")
 	if code, _ := httpGet(t, base+"/Packages/code-1.100.0-1.x86_64.rpm"); code == http.StatusOK {
 		t.Error("old version should not be mirrored under newest-only")
@@ -405,7 +425,7 @@ func TestCollectRpmNewestOnly(t *testing.T) {
 	keptSHA := aptSHA256([]byte("FAKE-RPM-code-1.101.2-1"))
 	_, repomd := httpGet(t, base+"/repodata/repomd.xml")
 	for _, typ := range []string{"primary", "filelists", "other"} {
-		_, gz := httpGet(t, base+"/repodata/"+typ+".xml.gz")
+		_, gz := httpGet(t, rpmMetadataURL(t, base, typ))
 		plain, err := gunzip([]byte(gz), maxIndexPlainBytes)
 		if err != nil {
 			t.Fatalf("gunzip %s: %v", typ, err)
@@ -436,6 +456,54 @@ func TestCollectRpmNewestOnly(t *testing.T) {
 	}
 	if all.ExportedModules != 2 {
 		t.Errorf("all-versions bundled %d packages, want 2", all.ExportedModules)
+	}
+}
+
+// Changing filters on an unchanged upstream changes the bytes behind the
+// same upstream href. Switching back needs a publication with no new files.
+func TestRpmIndexFilterRoundTrip(t *testing.T) {
+	mux := http.NewServeMux()
+	registerRpmRepoVersions(t, mux, "/repo", "code", [][2]string{{"1.0", "1"}, {"2.0", "1"}})
+	up := httptest.NewServer(mux)
+	defer up.Close()
+	ls, priv := newRpmLowServer(t)
+	hs := newTestHighServer(t, priv.Public().(ed25519.PublicKey))
+	srv := httptest.NewServer(hs)
+	defer srv.Close()
+	base := srv.URL + "/rpm/code"
+	req := RpmCollectRequest{Name: "code", BaseURL: up.URL + "/repo"}
+	oldSHA := aptSHA256([]byte("FAKE-RPM-code-1.0-1"))
+	for i, newest := range []bool{true, false, true} {
+		req.NewestOnly = &newest
+		res, err := ls.CollectRpm(t.Context(), req)
+		if err != nil || res.Skipped {
+			t.Fatalf("collect %d: %+v, err = %v", i, res, err)
+		}
+		if i == 2 && len(listArchiveEntries(t, ls.cfg.ExportDir, res.BundleID)) != 0 {
+			t.Fatal("filter reversion should reference already delivered files")
+		}
+		transferAptBundle(t, ls, hs, res.BundleID)
+		if got, err := hs.ImportNext(); err != nil || !got.Imported {
+			t.Fatalf("import %s: %+v, err = %v", res.BundleID, got, err)
+		}
+		for _, typ := range []string{"primary", "filelists", "other"} {
+			u := rpmMetadataURL(t, base, typ)
+			code, gz := httpGet(t, u)
+			if code != http.StatusOK || !strings.Contains(u, aptSHA256([]byte(gz))) {
+				t.Fatalf("expected a content-addressed %s index, got %s (HTTP %d)", typ, u, code)
+			}
+			plain, err := gunzip([]byte(gz), maxIndexPlainBytes)
+			if err != nil || bytes.Contains(plain, []byte(oldSHA)) == newest {
+				t.Fatalf("%s with newest_only=%t: %s, err = %v", typ, newest, plain, err)
+			}
+			if i == 0 {
+				// Simulate an existing install with a filtered index at the legacy path.
+				writeFile(t, filepath.Join(hs.rpmDir(), "code", "repodata", typ+".xml.gz"), []byte(gz))
+			}
+		}
+	}
+	if res, err := ls.CollectRpm(t.Context(), req); err != nil || !res.Skipped {
+		t.Fatalf("identical snapshot should be skipped: %+v, err = %v", res, err)
 	}
 }
 
@@ -500,7 +568,7 @@ func TestCollectRpmZstdMetadata(t *testing.T) {
 	keptSHA := aptSHA256([]byte("FAKE-RPM-code-1.101.2-1"))
 	droppedSHA := aptSHA256([]byte("FAKE-RPM-code-1.100.0-1"))
 	for _, typ := range []string{"primary", "filelists", "other"} {
-		_, zst := httpGet(t, base+"/repodata/"+typ+".xml.zst")
+		_, zst := httpGet(t, rpmMetadataURL(t, base, typ))
 		plain, err := zstdDecompress([]byte(zst), maxIndexPlainBytes)
 		if err != nil {
 			t.Fatalf("zstd decompress served %s: %v", typ, err)
@@ -693,9 +761,9 @@ func TestLowToHighRpmPipeline(t *testing.T) {
 
 	// Every metadata file is served, including filelists and updateinfo — the
 	// types a createrepo_c-only regeneration would drop.
-	assertServed(t, base+"/repodata/primary.xml.gz", "")
-	assertServed(t, base+"/repodata/filelists.xml.gz", "")
-	assertServed(t, base+"/repodata/updateinfo.xml.gz", "")
+	for _, typ := range []string{"primary", "filelists", "updateinfo"} {
+		assertServed(t, rpmMetadataURL(t, base, typ), "")
+	}
 
 	// The regenerated repomd lists all three types.
 	for _, want := range []string{`type="primary"`, `type="filelists"`, `type="updateinfo"`, "sha256"} {
@@ -706,7 +774,7 @@ func TestLowToHighRpmPipeline(t *testing.T) {
 		t.Error("repomd.xml.asc should be absent without a high-side signing key")
 	}
 	// The served primary lists the package (carried verbatim from upstream).
-	_, body := httpGet(t, base+"/repodata/primary.xml.gz")
+	_, body := httpGet(t, rpmMetadataURL(t, base, "primary"))
 	plain, err := gunzip([]byte(body), maxIndexPlainBytes)
 	if err != nil {
 		t.Fatalf("gunzip primary: %v", err)
@@ -755,7 +823,7 @@ func TestRpmMetadataDownloadsAsAttachment(t *testing.T) {
 	}
 	srv := httptest.NewServer(high)
 	t.Cleanup(srv.Close)
-	resp, err := http.Get(srv.URL + "/rpm/fixture/repodata/groups.xml")
+	resp, err := http.Get(rpmMetadataURL(t, srv.URL+"/rpm/fixture", "group"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -824,7 +892,7 @@ func TestCollectRpmMultipleRepos(t *testing.T) {
 	assertServed(t, srv.URL+"/rpm/"+nCode+"/Packages/code-1.0-1.x86_64.rpm", "FAKE-RPM-code")
 	assertServed(t, srv.URL+"/rpm/"+nTools+"/Packages/tool-2.0-1.x86_64.rpm", "FAKE-RPM-tool")
 
-	_, body := httpGet(t, srv.URL+"/rpm/"+nCode+"/repodata/primary.xml.gz")
+	_, body := httpGet(t, rpmMetadataURL(t, srv.URL+"/rpm/"+nCode, "primary"))
 	plain, err := gunzip([]byte(body), maxIndexPlainBytes)
 	if err != nil {
 		t.Fatal(err)

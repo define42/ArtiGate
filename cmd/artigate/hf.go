@@ -773,15 +773,47 @@ func (s *LowServer) CollectHF(ctx context.Context, req HFCollectRequest) (Export
 		return ExportResult{}, fmt.Errorf("nothing could be fetched: %s", summarizeFailures(failed))
 	}
 
+	metadata, err := hfExportMetadata(models, repos)
+	if err != nil {
+		return ExportResult{}, err
+	}
 	emitProgress(ctx, "Packing %d file(s) into a signed bundle…", len(files))
 	res, err := s.exportIfNew(ctx, streamHF, stageRoot, files, req.Force, func(seq int64) (ExportResult, error) {
 		return s.writeHFBundle(ctx, seq, stageRoot, files, models, repos)
-	})
+	}, metadata...)
 	if err != nil {
 		return ExportResult{}, err
 	}
 	res.SkippedModules = failed
 	return res, nil
+}
+
+// Mirror the three records mergeHFModel and mergeHFRepo update independently.
+// Two refs can share a snapshot, and a different exclusion list can replace
+// that snapshot's file list even when the commit and every blob are known.
+func hfExportMetadata(models []HFModel, repos []HFRepo) ([]ExportMetadata, error) {
+	var metadata []ExportMetadata
+	for _, model := range models {
+		for _, variant := range model.Variants {
+			m, err := exportMetadataFor("variant/"+model.Org+"/"+model.Name+"/"+variant.Tag, variant)
+			if err != nil {
+				return nil, err
+			}
+			metadata = append(metadata, m)
+		}
+	}
+	for _, repo := range repos {
+		name := repo.Org + "/" + repo.Name + "/"
+		snapshot, err := exportMetadataFor("snapshot/"+name+repo.Revision, repo.Files)
+		if err != nil {
+			return nil, err
+		}
+		metadata = append(metadata, snapshot)
+		if repo.Ref != "" {
+			metadata = append(metadata, ExportMetadata{Key: "ref/" + name + repo.Ref, SHA256: sha256Hex([]byte(repo.Revision))})
+		}
+	}
+	return metadata, nil
 }
 
 // parseHFCollectRequest parses and de-duplicates both reference lists.

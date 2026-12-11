@@ -969,12 +969,12 @@ func (e *manifestTooNewError) Error() string {
 		e.bundleID, e.format, versionString(), manifestFormatCurrent)
 }
 
-// classifyManifestError keeps a too-new-format manifest retryable — the
-// signed bytes become importable the moment the binary is upgraded — while
-// every other manifest failure stays terminal for these bytes.
+// A newer format needs an upgrade. A failed open or read of either the
+// manifest or its signature needs a local retry. Neither proves bad bytes.
 func classifyManifestError(err error) error {
 	var tooNew *manifestTooNewError
-	if errors.As(err, &tooNew) {
+	var pathErr *os.PathError
+	if errors.As(err, &tooNew) || errors.As(err, &pathErr) {
 		return err
 	}
 	return invalidBundle(err)
@@ -1356,7 +1356,7 @@ func (s *HighServer) quarantineFutureBundlesLocked() error {
 	if err := s.sortLandingStreamsLocked(byStream); err != nil {
 		return err
 	}
-	return s.rejectInvalidQuarantineLocked()
+	return s.reconcileQuarantineLocked()
 }
 
 func (s *HighServer) sortLandingStreamsLocked(byStream map[string][]int64) error {
@@ -1413,27 +1413,45 @@ func (s *HighServer) sortLandingBundleLocked(stream string, seq, next int64) err
 	return nil
 }
 
-// rejectInvalidQuarantineLocked also cleans hostile files already placed in
-// quarantine by an older release or by a folder transport.
-func (s *HighServer) rejectInvalidQuarantineLocked() error {
-	byStream, err := findBundleStreams(s.cfg.Quarantine)
+// Reconcile every artifact because a crash after the sequence commit can
+// interrupt the move to imported/ even after the manifest has left quarantine.
+// Unsupported and excessively future bundles can also arrive here directly.
+func (s *HighServer) reconcileQuarantineLocked() error {
+	byStream, err := findBundleSequences(s.cfg.Quarantine, parseBundleArtifactName)
 	if err != nil {
 		return err
 	}
 	for stream, seqs := range byStream {
-		next := s.importedSequence(stream) + 1
-		for _, seq := range seqs {
-			if isKnownStream(stream) && !(seq > next && seq-next > maxFutureSequenceGap) {
-				continue
-			}
+		if err := s.reconcileQuarantineStreamLocked(stream, seqs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *HighServer) reconcileQuarantineStreamLocked(stream string, seqs []int64) error {
+	known := isKnownStream(stream)
+	next := s.importedSequence(stream) + 1
+	for _, seq := range seqs {
+		var reason string
+		switch {
+		case !known:
+			reason = fmt.Sprintf("unsupported bundle stream %q", stream)
+		case seq < next:
+			// Cleanup is best effort, like the original post-commit move.
+			// A full landing volume must not block other streams.
 			id := bundleIDFor(stream, seq)
-			reason := fmt.Sprintf("unsupported bundle stream %q", stream)
-			if isKnownStream(stream) {
-				reason = fmt.Sprintf("sequence %d is more than %d ahead of next expected sequence %d", seq, maxFutureSequenceGap, next)
+			if err := moveBundleFiles(s.cfg.Quarantine, filepath.Join(s.cfg.Landing, "duplicates"), id); err != nil {
+				log.Printf("move already imported %s from quarantine: %v", id, err)
 			}
-			if err := s.rejectBundleLocked(s.cfg.Quarantine, id, reason); err != nil {
-				return err
-			}
+			continue
+		case seq-next > maxFutureSequenceGap:
+			reason = fmt.Sprintf("sequence %d is more than %d ahead of next expected sequence %d", seq, maxFutureSequenceGap, next)
+		default:
+			continue
+		}
+		if err := s.rejectBundleLocked(s.cfg.Quarantine, bundleIDFor(stream, seq), reason); err != nil {
+			return err
 		}
 	}
 	return nil

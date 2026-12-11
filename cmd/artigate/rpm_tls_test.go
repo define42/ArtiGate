@@ -245,8 +245,8 @@ func TestCollectRpmTLSProfileMirrorsProtectedRepository(t *testing.T) {
 	server := httptest.NewServer(high)
 	t.Cleanup(server.Close)
 	assertServed(t, server.URL+"/rpm/baseos/Packages/rhel-fixture-1.0-1.x86_64.rpm", f.rpmBody)
-	for _, path := range []string{"primary.xml.gz", "filelists.xml.gz", "updateinfo.xml.gz"} {
-		assertServed(t, server.URL+"/rpm/baseos/repodata/"+path, "")
+	for _, typ := range []string{"primary", "filelists", "updateinfo"} {
+		assertServed(t, rpmMetadataURL(t, server.URL+"/rpm/baseos", typ), "")
 	}
 }
 

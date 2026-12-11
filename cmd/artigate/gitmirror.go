@@ -1516,11 +1516,17 @@ func (s *LowServer) CollectGit(ctx context.Context, req GitCollectRequest) (Expo
 	if err != nil {
 		return ExportResult{}, decorateUpstreamAuthError(err, creds)
 	}
+	// A ref selection replaces the whole advertisement. A new tag or HEAD
+	// can point at an object in the same pack. gitSelectRefs sorts by name.
+	metadata, err := exportMetadataFor(repo.Name, repo)
+	if err != nil {
+		return ExportResult{}, err
+	}
 	files := []ManifestFile{mf}
 	emitProgress(ctx, "Packing %d file(s) into a signed bundle…", len(files))
 	return s.exportIfNew(ctx, streamGit, stageRoot, files, req.Force, func(seq int64) (ExportResult, error) {
 		return s.writeGitBundle(ctx, seq, stageRoot, files, repo)
-	})
+	}, metadata)
 }
 
 // gitMirrorToStaging performs the network fetch and pack verification,

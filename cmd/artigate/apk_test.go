@@ -1002,6 +1002,63 @@ func TestApkLowToHighPipeline(t *testing.T) {
 	}
 }
 
+func TestApkDeltaRetriesAfterIndexFailure(t *testing.T) {
+	t.Parallel()
+	fx := newApkTestFixture(t)
+	first := fx.collect(t, ApkCollectRequest{})
+	name := apkTestMirrorName(t, fx.ls, first.BundleID)
+	fx.setIndex(t, fx.foo09.stanza())
+	delta := fx.collect(t, ApkCollectRequest{})
+	for _, failure := range []string{"unreadable", "malformed", "wrong mirror"} {
+		t.Run(failure, func(t *testing.T) {
+			hs := newTestHighServer(t, fx.priv.Public().(ed25519.PublicKey))
+			apkTestImport(t, fx.ls, hs, first.BundleID)
+			dir := filepath.Join(hs.apkDir(), name)
+			catalog := filepath.Join(dir, "index.json")
+			index := filepath.Join(dir, "v3.22", "main", "x86_64", "APKINDEX.tar.gz")
+			original, err := os.ReadFile(catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			published, err := os.ReadFile(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch failure {
+			case "unreadable":
+				if err := os.Chmod(catalog, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(catalog); err == nil {
+					t.Skip("process can read files without permission")
+				}
+			case "malformed":
+				writeFile(t, catalog, []byte("{"))
+			case "wrong mirror":
+				writeFile(t, catalog, []byte(`{"name":"other"}`))
+			}
+			transferAptBundle(t, fx.ls, hs, delta.BundleID)
+			if _, err := hs.ImportNext(); err == nil || hs.importedSequence(streamApk) != first.Sequence {
+				t.Fatalf("delta advanced past %s index: %v", failure, err)
+			}
+			if got, err := os.ReadFile(index); err != nil || !bytes.Equal(got, published) {
+				t.Fatalf("published APKINDEX changed after failure: %v", err)
+			}
+			if err := os.Chmod(catalog, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, catalog, original)
+			if _, err := hs.ImportNext(); err != nil || hs.importedSequence(streamApk) != delta.Sequence {
+				t.Fatalf("delta retry failed: %v", err)
+			}
+			m, err := hs.readApkMirrorIndex(name)
+			if err != nil || len(m.Packages) != 3 {
+				t.Fatalf("retry should preserve both prior packages and the delta: %+v, %v", m.Packages, err)
+			}
+		})
+	}
+}
+
 // TestApkCollectAllVersions turns newest-only off and mirrors every listed
 // version.
 func TestApkCollectAllVersions(t *testing.T) {

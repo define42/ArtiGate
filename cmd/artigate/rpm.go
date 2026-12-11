@@ -570,7 +570,7 @@ func defaultRpmArches(arches []string) []string {
 
 // restageIndex overwrites one staged metadata index with the rewritten XML
 // (recompressed to match the original href) and updates the matching manifest
-// file and the typ <data> entry to the rewritten file's checksums/sizes, so
+// file and all matching <data> entries to the rewritten checksums/sizes, so
 // the bundle manifest and the high side's regenerated repomd stay consistent.
 func restageIndex(stageRoot, name, typ, href string, newPlain []byte, files []ManifestFile, repodata []RpmData) error {
 	compressed, err := compressByExt(href, newPlain)
@@ -593,7 +593,7 @@ func restageIndex(stageRoot, name, typ, href string, newPlain []byte, files []Ma
 		}
 	}
 	for i := range repodata {
-		if repodata[i].Type == typ {
+		if repodata[i].Href == href {
 			repodata[i].ChecksumType, repodata[i].Checksum = "sha256", sum
 			repodata[i].OpenChecksumType, repodata[i].OpenChecksum = "sha256", openSum
 			if repodata[i].Size > 0 {
@@ -742,10 +742,27 @@ func (s *LowServer) CollectRpm(ctx context.Context, req RpmCollectRequest) (Expo
 		return ExportResult{}, errors.New("rpm mirror produced no packages")
 	}
 
+	return s.exportRpm(ctx, stageRoot, files, mirrors, req.Force)
+}
+
+// Returning to a previously collected filter can reuse every file but still
+// needs to replace repomd.xml. Track the active snapshot per mirror. The
+// primary index already identifies all packages, so avoid hashing the large
+// package list a second time.
+func (s *LowServer) exportRpm(ctx context.Context, stageRoot string, files []ManifestFile, mirrors []RpmMirror, force bool) (ExportResult, error) {
+	metadata := make([]ExportMetadata, 0, len(mirrors))
+	for _, mirror := range mirrors {
+		mirror.Packages = nil
+		record, err := exportMetadataFor(mirror.Name, mirror)
+		if err != nil {
+			return ExportResult{}, err
+		}
+		metadata = append(metadata, record)
+	}
 	emitProgress(ctx, "Packing %d file(s) into a signed bundle…", len(files))
-	return s.exportIfNew(ctx, streamRpm, stageRoot, files, req.Force, func(seq int64) (ExportResult, error) {
+	return s.exportIfNew(ctx, streamRpm, stageRoot, files, force, func(seq int64) (ExportResult, error) {
 		return s.writeRpmBundle(ctx, seq, stageRoot, files, mirrors)
-	})
+	}, metadata...)
 }
 
 // rpmMirrorTLSClient loads after acquiring the stream lock so queued collects
@@ -779,8 +796,6 @@ func decorateRpmAuthError(err error, creds map[string]registryCredential, profil
 	return fmt.Errorf("TLS profile %q: %w", profile, err)
 }
 
-// mirrorRpmRepo downloads and verifies repomd, every metadata file it lists, and
-// every .rpm, staging them under stageRoot.
 // downloadRpmMetadata downloads and verifies every metadata file repomd
 // references, returning the manifest files, the <data> entries, and the primary
 // index's href.
@@ -803,6 +818,34 @@ func (s *LowServer) downloadRpmMetadata(ctx context.Context, cfg rpmMirrorConfig
 	return files, repodata, primaryRel, nil
 }
 
+// Name metadata by its final, compressed bytes after filtering. Even unfiltered
+// indexes need a new path: an older exporter may already have installed a
+// filtered copy at the upstream href. Keep the basename and compression suffix
+// for clients. downloadRpmMetadata returns the two slices in matching order.
+func addressRpmMetadata(stageRoot, name string, files []ManifestFile, repodata []RpmData) error {
+	moved := make(map[string]bool, len(files))
+	for i, file := range files {
+		href := path.Join("repodata/artigate", file.SHA256, path.Base(file.Path))
+		repodata[i].Href = href
+		files[i].Path = rpmFileRel(name, href)
+		if moved[file.Path] {
+			continue // multiple repomd entries may reference one file
+		}
+		src := filepath.Join(stageRoot, filepath.FromSlash(file.Path))
+		dst := filepath.Join(stageRoot, filepath.FromSlash(files[i].Path))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+		moved[file.Path] = true
+	}
+	return nil
+}
+
+// mirrorRpmRepo downloads and verifies repomd, every metadata file it lists, and
+// every selected .rpm, staging them under stageRoot.
 func (s *LowServer) mirrorRpmRepo(ctx context.Context, cfg rpmMirrorConfig, stageRoot string, arches []string, newestOnly bool, prior func(path, sha256 string) bool) (RpmMirror, []ManifestFile, error) {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	cfg.BaseURL = base // normalized for every fetch below (cfg is a local copy)
@@ -840,6 +883,9 @@ func (s *LowServer) mirrorRpmRepo(ctx context.Context, cfg rpmMirrorConfig, stag
 	pkgs, err = applyRpmFilters(stageRoot, cfg.Name, primaryRel, primaryPlain, pkgs, files, mirror.Repodata, arches, newestOnly)
 	if err != nil {
 		return RpmMirror{}, nil, err
+	}
+	if err := addressRpmMetadata(stageRoot, cfg.Name, files, mirror.Repodata); err != nil {
+		return RpmMirror{}, nil, fmt.Errorf("stage metadata: %w", err)
 	}
 	mirror.Packages = pkgs
 	emitProgress(ctx, "  %s: %d package(s) [%s]", cfg.Name, len(pkgs), strings.Join(arches, " "))

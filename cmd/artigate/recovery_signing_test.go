@@ -79,6 +79,11 @@ func TestRecoveryRepositoryAPKSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 	index := filepath.Join(hs.apkDir(), name, "v3.22", "main", "x86_64", "APKINDEX.tar.gz")
+	checkRecoveryAPKSignature(t, index, key)
+}
+
+func checkRecoveryAPKSignature(t *testing.T, index string, key *rsa.PrivateKey) {
+	t.Helper()
 	data, err := os.ReadFile(index)
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +99,63 @@ func TestRecoveryRepositoryAPKSigning(t *testing.T) {
 	text, err := apkIndexFromArchive(data, 1<<20)
 	if err != nil || len(parseApkIndex(text)) != 2 {
 		t.Fatalf("regenerated APK index lost packages: %v", err)
+	}
+}
+
+func TestRecoveryAPKSigningBetweenContentAndMetadata(t *testing.T) {
+	t.Parallel()
+	fx := newApkTestFixture(t)
+	fx.ls.splitBudget = bundlePackBaseOverheadBytes + estimatedPackedBytes(int64(max(len(fx.foo10.apk), len(fx.bar.apk))))
+	collected := fx.collect(t, ApkCollectRequest{})
+	if len(collected.Bundles) != 2 {
+		t.Fatalf("expected a content part and a final bundle, got %v", collected.Bundles)
+	}
+	// Reconstruct the history at the point where only the first part exists.
+	root := checkpointTestRoot(t, map[string]int64{streamApk: 1})
+	for _, suffix := range bundleSuffixes() {
+		file := collected.Bundles[0] + suffix
+		if err := copyFileAtomic(filepath.Join(fx.ls.cfg.ExportDir, file), filepath.Join(root, "bundles", file), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output := filepath.Join(t.TempDir(), "checkpoint")
+	a, err := createRecoveryCheckpoint(t.Context(), checkpointOptions{Root: root, Output: output, PrivateKey: fx.priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := fx.priv.Public().(ed25519.PublicKey)
+	keyPath, key := apkTestRSAKeyFile(t)
+	cfg := HighConfig{
+		Root: filepath.Join(t.TempDir(), "receiver"), Landing: t.TempDir(),
+		ApkRSAKey: keyPath, ApkKeyName: "recovery.rsa.pub",
+	}
+	_, err = restoreRecoveryArtifactPrepared(t.Context(), output, cfg.Root, pub, a.Digest, func(ctx context.Context, stage string) error {
+		return prepareRecoveryRepository(ctx, stage, cfg)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, err := NewHighServer(cfg, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := apkTestMirrorName(t, fx.ls, collected.BundleID)
+	index := filepath.Join(hs.apkDir(), name, "v3.22", "main", "x86_64", "APKINDEX.tar.gz")
+	if _, err := os.Stat(index); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected publication before metadata: %v", err)
+	}
+	apkTestImport(t, fx.ls, hs, collected.BundleID)
+	checkRecoveryAPKSignature(t, index, key)
+}
+
+func TestRecoveryAPKSigningRejectsPublishedIndexWithoutCatalog(t *testing.T) {
+	t.Parallel()
+	stage := t.TempDir()
+	index := filepath.Join(stage, "cache/download/apk/test/v3.22/main/x86_64/APKINDEX.tar.gz")
+	recoveryWriteTestFile(t, index, apkTestIndexArchive(t))
+	keyPath, _ := apkTestRSAKeyFile(t)
+	if err := prepareRecoveryRepository(t.Context(), stage, HighConfig{ApkRSAKey: keyPath}); err == nil {
+		t.Fatal("accepted a published APKINDEX without the catalog needed for signing")
 	}
 }
 

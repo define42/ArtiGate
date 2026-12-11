@@ -150,6 +150,12 @@ signed Alpine indexes locally before publishing the new root. A signing failure
 leaves the destination absent. These private keys remain on the receiver.
 Local high-side backups already preserve existing repository signatures.
 
+If a checkpoint falls between the first content part of a new Alpine mirror
+and its final metadata bundle, restore keeps the package files unpublished.
+Replay the remaining bundles in sequence to build and sign the first index.
+Restore still fails if a published Alpine index lacks the catalog needed to
+regenerate it.
+
 ### Checkpoint trust and subsequent checkpoints
 
 Checkpoints are administrative snapshots. Their repository metadata is derived

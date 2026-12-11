@@ -487,7 +487,7 @@ func TestCovM2_ImportBundleFromDirLockedIncomplete(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// rejectInvalidQuarantineLocked (via ImportStatus → quarantineFutureBundlesLocked)
+// reconcileQuarantineLocked (via ImportStatus → quarantineFutureBundlesLocked)
 // -----------------------------------------------------------------------------
 
 func TestCovM2_RejectInvalidQuarantine(t *testing.T) {
