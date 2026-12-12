@@ -13,9 +13,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"example.com/artigate/buildin"
 )
@@ -367,6 +369,9 @@ func rpmMetadataURL(t *testing.T, base, typ string) string {
 	}
 	for _, entry := range md.Data {
 		if entry.Type == typ {
+			if path.Dir(entry.Location.Href) != "repodata" {
+				t.Fatalf("DNF needs a flat repodata path, got %q", entry.Location.Href)
+			}
 			return base + "/" + entry.Location.Href
 		}
 	}
@@ -508,6 +513,19 @@ func TestRpmIndexFilterRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRpmMetadataHrefLongName(t *testing.T) {
+	file := ManifestFile{Path: "repodata/" + strings.Repeat("界", 70) + "-primary.xml.zst", SHA256: sha256Hex([]byte("index"))}
+	href := rpmMetadataHref(file)
+	if path.Dir(href) != "repodata" || len(path.Base(href)) > 255 || !utf8.ValidString(href) ||
+		!strings.Contains(href, file.SHA256) || !strings.HasSuffix(href, "-primary.xml.zst") {
+		t.Fatalf("invalid metadata path %q", href)
+	}
+	file.Path = href
+	if again := rpmMetadataHref(file); again != href {
+		t.Fatalf("mirroring an existing index changed %q to %q", href, again)
+	}
+}
+
 func TestRpmSharedMetadataPath(t *testing.T) {
 	stage := t.TempDir()
 	body := []byte("<updates/>")
@@ -523,7 +541,7 @@ func TestRpmSharedMetadataPath(t *testing.T) {
 	if err := addressRpmMetadata(stage, "code", files, data); err != nil {
 		t.Fatal(err)
 	}
-	want := "repodata/artigate/" + file.SHA256 + "/updates.xml"
+	want := "repodata/artigate-" + file.SHA256 + "-updates.xml"
 	for i := range files {
 		if data[i].Href != want || files[i].Path != rpmFileRel("code", want) {
 			t.Fatalf("entry %d: metadata %q, path %q", i, data[i].Href, files[i].Path)
@@ -539,12 +557,18 @@ func TestRpmMetadataStagingFailure(t *testing.T) {
 	ls, _ := newRpmLowServer(t)
 	cfg := rpmMirrorConfig{Name: "code", BaseURL: up.URL + "/yumrepos/vscode"}
 	stage := t.TempDir()
-	// A file at the directory needed for digest paths must stop the mirror
-	// before it advertises any missing metadata or downloads packages.
-	blocker := filepath.Join(stage, rpmFileRel(cfg.Name, "repodata/artigate"))
-	if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+	// A directory at the destination must stop the mirror before it
+	// advertises any missing metadata or downloads packages.
+	status, primary := httpGet(t, cfg.BaseURL+"/repodata/primary.xml.gz")
+	if status != http.StatusOK {
+		t.Fatalf("fetch primary: HTTP %d", status)
+	}
+	target := "repodata/artigate-" + sha256Hex([]byte(primary)) + "-primary.xml.gz"
+	dir := filepath.Join(stage, rpmFileRel(cfg.Name, target))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	blocker := filepath.Join(dir, "marker")
 	writeFile(t, blocker, []byte("existing"))
 	mirror, files, err := ls.mirrorRpmRepo(t.Context(), cfg, stage, []string{"x86_64"}, false, ls.priorFileCheck(streamRpm, false))
 	if err == nil || !strings.Contains(err.Error(), "stage metadata") || len(files) != 0 || len(mirror.Repodata) != 0 {
@@ -559,6 +583,12 @@ func TestRpmMissingStagedMetadata(t *testing.T) {
 	missing := ManifestFile{Path: rpmFileRel("code", "repodata/missing.xml"), SHA256: sha256Hex(nil)}
 	if err := addressRpmMetadata(t.TempDir(), "code", []ManifestFile{missing}, make([]RpmData, 1)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing source: %v", err)
+	}
+	stage := t.TempDir()
+	mustMkdir(t, filepath.Join(stage, "rpm", "code"))
+	writeFile(t, filepath.Join(stage, "rpm", "code", "repodata"), []byte("blocked"))
+	if err := addressRpmMetadata(stage, "code", []ManifestFile{missing}, make([]RpmData, 1)); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("blocked metadata directory: %v", err)
 	}
 }
 
@@ -878,7 +908,8 @@ func TestRpmMetadataDownloadsAsAttachment(t *testing.T) {
 	}
 	srv := httptest.NewServer(high)
 	t.Cleanup(srv.Close)
-	resp, err := http.Get(rpmMetadataURL(t, srv.URL+"/rpm/fixture", "group"))
+	metadataURL := rpmMetadataURL(t, srv.URL+"/rpm/fixture", "group")
+	resp, err := http.Get(metadataURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -895,7 +926,7 @@ func TestRpmMetadataDownloadsAsAttachment(t *testing.T) {
 		t.Errorf("XML content type = %q, err = %v", resp.Header.Get("Content-Type"), err)
 	}
 	disposition, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
-	if err != nil || disposition != "attachment" || params["filename"] != "groups.xml" {
+	if err != nil || disposition != "attachment" || params["filename"] != path.Base(metadataURL) {
 		t.Errorf("content disposition = %q, err = %v", resp.Header.Get("Content-Disposition"), err)
 	}
 	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {

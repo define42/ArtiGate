@@ -818,14 +818,27 @@ func (s *LowServer) downloadRpmMetadata(ctx context.Context, cfg rpmMirrorConfig
 	return files, repodata, primaryRel, nil
 }
 
-// Name metadata by its final, compressed bytes after filtering. Even unfiltered
-// indexes need a new path: an older exporter may already have installed a
-// filtered copy at the upstream href. Keep the basename and compression suffix
-// for clients. downloadRpmMetadata returns the two slices in matching order.
+// Librepo creates only repodata/ in the client cache. Keep the final digest
+// in the filename so DNF can download the index without a nested directory.
+// Reserve room under the 255-byte filename limit for staging suffixes and
+// preserve the compression extension even for long upstream names.
+func rpmMetadataHref(file ManifestFile) string {
+	const maxLabelBytes = 160
+	prefix := "artigate-" + file.SHA256 + "-"
+	label := strings.TrimPrefix(path.Base(file.Path), prefix)
+	if len(label) > maxLabelBytes {
+		label = strings.ToValidUTF8(label[len(label)-maxLabelBytes:], "")
+	}
+	return "repodata/" + prefix + label
+}
+
+// Even unfiltered indexes need a new path: an older exporter may already
+// have installed a filtered copy at the upstream href. downloadRpmMetadata
+// returns the two slices in matching order.
 func addressRpmMetadata(stageRoot, name string, files []ManifestFile, repodata []RpmData) error {
 	moved := make(map[string]bool, len(files))
 	for i, file := range files {
-		href := path.Join("repodata/artigate", file.SHA256, path.Base(file.Path))
+		href := rpmMetadataHref(file)
 		repodata[i].Href = href
 		files[i].Path = rpmFileRel(name, href)
 		if moved[file.Path] {
