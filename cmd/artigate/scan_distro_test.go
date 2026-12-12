@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -100,6 +101,37 @@ func TestVerifiedScanAPKPrimary(t *testing.T) {
 	p := d.verifiedAPKPrimary(name)
 	if p.Name != "libcrypto3" || p.APK == nil || p.APK.Origin != "openssl" || p.PURL != "pkg:apk/alpine/libcrypto3@3.5.4-r0?arch=x86_64" {
 		t.Fatalf("incorrect package %+v", p)
+	}
+	// A Syft document may omit the source or relationship array. Keep the
+	// origin evidence for Grype and only link a source that is present.
+	for _, source := range []string{"", `,"source":{"id":"archive"}`} {
+		sbom := filepath.Join(t.TempDir(), "sbom.syft.json")
+		writeFile(t, sbom, []byte(`{"artifacts":[]`+source+`}`))
+		if err := enrichScanSBOM(t.Context(), sbom, p, d); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(sbom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Artifacts []struct {
+				ID, MetadataType string
+				Metadata         scanAPKMetadata
+			}
+			ArtifactRelationships []struct{ Parent, Child string }
+		}
+		if err := json.Unmarshal(b, &doc); err != nil || len(doc.Artifacts) != 1 {
+			t.Fatalf("enriched APK inventory: %s, %v", b, err)
+		}
+		a := doc.Artifacts[0]
+		if a.MetadataType != "apk-db-entry" || a.Metadata != *p.APK {
+			t.Fatalf("missing APK origin metadata: %+v", a)
+		}
+		rels := doc.ArtifactRelationships
+		if source == "" && len(rels) != 0 || source != "" && (len(rels) != 1 || rels[0].Parent != "archive" || rels[0].Child != a.ID) {
+			t.Fatalf("unexpected relationships: %s", b)
+		}
 	}
 	d.APKOrigin = "unrelated"
 	if p := d.verifiedAPKPrimary(name); p.Name != "" {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,5 +159,25 @@ func TestNpmScanVerifiesOnlyObservedPrimary(t *testing.T) {
 				t.Fatalf("coverage = %q, err = %v", got.Coverage, err)
 			}
 		})
+	}
+}
+
+func TestEnrichScanRejectsDamagedInventory(t *testing.T) {
+	t.Parallel()
+	name := filepath.Join(t.TempDir(), "sbom.syft.json")
+	pkg := newScanPrimary("widget", "1.0", "gem", "ruby", "gem", sha256Hex([]byte("widget")))
+	if err := enrichScanSBOM(t.Context(), name, pkg, scanDistroContext{}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing inventory: %v", err)
+	}
+	for _, body := range []string{
+		`[]`, `{}`, `{1:2}`, `{"artifacts":[]`, `{"artifacts":[}`, `{"artifacts":[1]}`,
+		`{"artifacts":null}`, `{"artifacts":[],"artifacts":[]}`, `{"artifacts":[]}{}`,
+		`{"artifacts":[],"source":42}`, `{"artifacts":[],"distro":`,
+	} {
+		writeFile(t, name, []byte(body))
+		if err := enrichScanSBOM(t.Context(), name, pkg, scanDistroContext{}); err == nil {
+			t.Errorf("accepted damaged inventory %s", body)
+		}
+		wantScanBytes(t, name, body)
 	}
 }

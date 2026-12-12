@@ -1,8 +1,7 @@
-//go:build integration
-
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,65 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSFTPPollerOversizedHeartbeatDoesNotBlockImport(t *testing.T) {
+	fx := newSFTPFixture(t)
+	ls := newBareLowServer(t)
+	ls.cfg.SFTP = &fx.cfg
+	hs := newTestHighServer(t, ls.privateKey.Public().(ed25519.PublicKey))
+	hs.cfg.SFTP = &fx.cfg
+	fx.write(t, diodeHeartbeatFileName, make([]byte, diodeMaxHeartbeatPacketBytes+1))
+	fx.fs.resetOperations("")
+	if err := hs.pollSFTP(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized heartbeat: %v", err)
+	}
+	res := collectUpload(t, ls, "tools", []uploadPair{{"poll.txt", "available despite heartbeat error"}})
+	if res.DiodeError != "" {
+		t.Fatal(res.DiodeError)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hs.runSFTPPoller(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("SFTP poller did not stop on cancellation")
+		}
+	}()
+	waitForImportedState(t, hs, streamUploads, res.Sequence)
+	for _, op := range fx.fs.operations() {
+		if op.method == "Get" && path.Base(op.name) == diodeHeartbeatFileName {
+			t.Fatal("downloaded an oversized heartbeat instead of checking its listed size")
+		}
+	}
+}
+
+func TestSFTPFileChangedSinceListing(t *testing.T) {
+	fx := newSFTPFixture(t)
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	hs.cfg.SFTP = &fx.cfg
+	client := fx.client(t)
+	const name = "go-bundle-000001.tar.gz"
+	fx.write(t, name, []byte("first"))
+	info, err := client.Stat("/inbox/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.write(t, name, []byte("replacement"))
+	if err := hs.stageSFTPFile(client, info, 1024); err == nil || !strings.Contains(err.Error(), "changed since listing") {
+		t.Fatalf("staging a replaced file: %v", err)
+	}
+	if entries, err := os.ReadDir(hs.cfg.Landing); err != nil || len(entries) != 0 {
+		t.Fatalf("staged a changed file: %v, %v", entries, err)
+	}
+}
 
 func TestSFTPLowToHighSignedBundleAndHeartbeat(t *testing.T) {
 	fx := newSFTPFixture(t)

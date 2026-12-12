@@ -56,6 +56,10 @@ func TestSFTPEnvironmentConfig(t *testing.T) {
 	if cfg, err := sftpConfigFromEnv(); cfg != nil || err != nil {
 		t.Fatalf("disabled config = %v, %v", cfg, err)
 	}
+	t.Setenv("ARTIGATE_SFTP_URL", "sftp://sender@example.test/in%ZZbox")
+	if _, err := sftpConfigFromEnv(); err == nil {
+		t.Fatal("SFTP accepted a malformed remote directory")
+	}
 	t.Setenv("ARTIGATE_SFTP_URL", "sftp://sender@example.test/inbox")
 	t.Setenv("ARTIGATE_SFTP_PASSWORD", "secret-value")
 	if _, err := sftpConfigFromEnv(); err == nil {
@@ -82,6 +86,12 @@ func TestSFTPEnvironmentConfig(t *testing.T) {
 				}
 			})
 		}
+	}
+	t.Setenv("ARTIGATE_SFTP_POLL_INTERVAL", "15s")
+	t.Setenv("ARTIGATE_SFTP_TIMEOUT", "2m")
+	cfg, err = sftpConfigFromEnv()
+	if err != nil || cfg.PollInterval != 15*time.Second || cfg.Timeout != 2*time.Minute {
+		t.Fatalf("explicit SFTP durations were not applied: %v", err)
 	}
 	t.Setenv("ARTIGATE_SFTP_PASSWORD", "")
 	if _, err := sftpConfigFromEnv(); err == nil {

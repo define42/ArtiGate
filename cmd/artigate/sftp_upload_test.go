@@ -1,5 +1,3 @@
-//go:build integration
-
 package main
 
 import (
@@ -78,6 +76,8 @@ func (fs *sftpTestFS) resetOperations(deny string) {
 	fs.deny = deny
 }
 
+// The server listens on loopback with an in-memory filesystem and temporary
+// host and client keys. No system SSH configuration or external service is used.
 type sftpTestFixture struct {
 	cfg      SFTPConfig
 	fs       *sftpTestFS
@@ -288,6 +288,68 @@ func TestSFTPDialAuthentication(t *testing.T) {
 	if _, closeClient, err := dialSFTP(t.Context(), &cfg); err == nil {
 		closeClient()
 		t.Fatal("connected to a host absent from known_hosts")
+	}
+}
+
+func TestSFTPDialRejectsInvalidKeyFiles(t *testing.T) {
+	fx := newSFTPFixture(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, tc := range []struct{ hosts, key, want string }{
+		{missing, fx.cfg.PrivateKeyPath, "load SFTP known hosts"},
+		{fx.cfg.KnownHostsPath, missing, "read SFTP private key"},
+		{fx.cfg.KnownHostsPath, fx.cfg.KnownHostsPath, "parse SFTP private key"},
+	} {
+		cfg := fx.cfg
+		cfg.KnownHostsPath, cfg.PrivateKeyPath = tc.hosts, tc.key
+		cfg.Password = "fixture-password"
+		_, closeClient, err := dialSFTP(t.Context(), &cfg)
+		if closeClient != nil {
+			closeClient()
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("expected %q even with a valid password, got %v", tc.want, err)
+		}
+	}
+}
+
+func TestSFTPCancelledTransfers(t *testing.T) {
+	fx := newSFTPFixture(t)
+	ls := newBareLowServer(t)
+	ls.cfg.SFTP = &fx.cfg
+	hs := newTestHighServer(t, nil)
+	hs.cfg.SFTP = &fx.cfg
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for operation, err := range map[string]error{
+		"upload":    ls.pushBundleToSFTP(ctx, "go-bundle-000001"),
+		"heartbeat": ls.uploadHeartbeatToSFTP(ctx, []byte("cancelled")),
+		"poll":      hs.pollSFTP(ctx),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled %s: %v", operation, err)
+		}
+	}
+}
+
+func TestSFTPInterruptedUploadPreservesPublishedFile(t *testing.T) {
+	fx := newSFTPFixture(t)
+	fx.write(t, diodeHeartbeatFileName, []byte("published"))
+	client := fx.client(t)
+	dest := path.Join("/inbox", diodeHeartbeatFileName)
+	if err := stageSFTPFile(client, dest, sftpBrokenReader{}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("interrupted upload: %v", err)
+	}
+	if got := string(fx.read(t, diodeHeartbeatFileName)); got != "published" {
+		t.Fatalf("interrupted upload left %q at the published path", got)
+	}
+	if err := stageSFTPFile(client, dest, strings.NewReader("retry")); err != nil {
+		t.Fatal(err)
+	}
+	if err := promoteSFTPFile(client, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fx.read(t, diodeHeartbeatFileName)); got != "retry" {
+		t.Fatalf("retry published %q", got)
 	}
 }
 

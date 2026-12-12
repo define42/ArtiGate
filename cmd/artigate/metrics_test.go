@@ -262,3 +262,85 @@ func TestDiskMetricsPresent(t *testing.T) {
 		t.Errorf("disk metrics missing:\n%s", p.String())
 	}
 }
+
+func TestMetricsMethods(t *testing.T) {
+	ls, _ := newAptLowServer(t)
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	for side, handler := range map[string]http.Handler{"low": ls, "high": hs} {
+		head := httptest.NewRecorder()
+		handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/metrics", nil))
+		if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Type") != metricsContentType {
+			t.Errorf("%s HEAD: code %d, %d bytes, %v", side, head.Code, head.Body.Len(), head.Header())
+		}
+		post := httptest.NewRecorder()
+		handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+		if post.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s POST: code %d, want 405", side, post.Code)
+		}
+	}
+}
+
+func TestMetricsScheduledExport(t *testing.T) {
+	ls, _ := newFakeLowServer(t)
+	w, err := ls.watches.Create(Watch{
+		Stream: streamGo, Spec: `{"modules":["example.com/test@v1.0.0"]}`,
+		IntervalSeconds: 3600, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls.runDueWatches()
+	waitWatchRecorded(t, ls, w.ID)
+	ran, err := ls.watches.Get(w.ID)
+	if err != nil || ran.LastRunAt == nil || ran.LastStatus != "ok" {
+		t.Fatalf("watch run: %+v, %v", ran, err)
+	}
+	body := doLowReq(t, ls, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`artigate_low_schedules{state="enabled"} 1`,
+		fmt.Sprintf(`artigate_low_schedule_last_run_timestamp_seconds{stream="go",id="%d"} %d`, w.ID, ran.LastRunAt.Unix()),
+		fmt.Sprintf(`artigate_low_schedule_last_run_success{stream="go",id="%d"} 1`, w.ID),
+		`artigate_low_jobs{state="ok"} 1`,
+		`artigate_low_bundles_outbound{stream="go"} 1`,
+		`artigate_low_bundles_retained{stream="go"} 1`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("missing sample %s", want)
+		}
+	}
+}
+
+func TestMetricsUnavailableStores(t *testing.T) {
+	ls, _ := newAptLowServer(t)
+	if err := ls.watches.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := doLowReq(t, ls, http.MethodGet, "/metrics", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "artigate_low_schedules_list_error 1\n") {
+		t.Fatalf("watch store error missing from scrape (HTTP %d)", w.Code)
+	}
+
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	// Replace the landing directory with a file to force a scan error.
+	landing := hs.cfg.Landing
+	if err := os.Remove(landing); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, landing, nil)
+	hs.importTick()
+	body := scrapeMetrics(t, hs)
+	if !strings.Contains(body, "artigate_high_status_error 1\n") || !strings.Contains(body, "artigate_high_import_errors_total 1\n") {
+		t.Fatal("import failure must set the status gauge and increment the error counter")
+	}
+	if err := os.Remove(landing); err != nil {
+		t.Fatal(err)
+	}
+	mustMkdir(t, landing)
+	hs.importTick()
+	body = scrapeMetrics(t, hs)
+	if strings.Contains(body, "artigate_high_status_error 1\n") || !strings.Contains(body, "artigate_high_import_errors_total 1\n") {
+		t.Fatal("recovery must clear the gauge and preserve the counter")
+	}
+}

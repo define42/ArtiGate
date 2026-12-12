@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,6 +116,16 @@ func TestRecoveryStoreRejectsUnauthenticatedAndTamperedData(t *testing.T) {
 			recoveryWriteTestFile(t, file, data)
 			return a.Digest
 		}},
+		{"manifest missing", func(t *testing.T, dir string, a recoveryArtifact) string {
+			if err := os.Remove(filepath.Join(dir, "manifest.json")); err != nil {
+				t.Fatal(err)
+			}
+			return a.Digest
+		}},
+		{"truncated part", func(t *testing.T, dir string, a recoveryArtifact) string {
+			writeFile(t, filepath.Join(dir, a.Manifest.Parts[0].Path), []byte("truncated"))
+			return a.Digest
+		}},
 		{"part missing", func(t *testing.T, dir string, a recoveryArtifact) string {
 			if err := os.Remove(filepath.Join(dir, a.Manifest.Parts[0].Path)); err != nil {
 				t.Fatal(err)
@@ -174,12 +185,19 @@ func TestRecoveryStoreCheckpointAuthentication(t *testing.T) {
 	if _, err := verifyRecoveryArtifact(t.Context(), dir, pub, a.Digest); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := verifyRecoveryArtifact(t.Context(), dir, nil, a.Digest); err == nil {
+		t.Fatal("checkpoint digest alone authorized restore")
+	}
 	wrong, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := verifyRecoveryArtifact(t.Context(), dir, wrong, a.Digest); err == nil {
 		t.Fatal("wrong checkpoint key accepted")
+	}
+	writeFile(t, filepath.Join(dir, "signature"), make([]byte, ed25519.SignatureSize+1))
+	if _, err := verifyRecoveryArtifact(t.Context(), dir, pub, a.Digest); err == nil || !strings.Contains(err.Error(), "type or size") {
+		t.Fatalf("oversized signature: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
@@ -206,6 +224,9 @@ func TestRecoveryStoreRejectsUnsafeManifestAndTar(t *testing.T) {
 			m.Files[0].Path = "/tmp/escaped"
 			h[0].Name = "/tmp/escaped"
 		}},
+		{"noncanonical path", func(m *recoveryManifest, _ []*tar.Header) { m.Files[0].Path = "cache/../file" }},
+		{"file as parent", func(m *recoveryManifest, _ []*tar.Header) { m.Files[1].Path = m.Files[0].Path + "/nested" }},
+		{"unexpected signing key", func(m *recoveryManifest, _ []*tar.Header) { m.KeyFingerprint = strings.Repeat("a", 64) }},
 		{"duplicate", func(m *recoveryManifest, h []*tar.Header) { m.Files[1] = m.Files[0]; *h[1] = *h[0] }},
 		{"symlink", func(_ *recoveryManifest, h []*tar.Header) {
 			h[0].Typeflag = tar.TypeSymlink
@@ -333,6 +354,9 @@ func TestRecoveryStoreCancellationAndNonOverwrite(t *testing.T) {
 	}
 	if _, err := writeRecoveryArtifact(t.Context(), source, artifactDir, recoveryTestManifest(), nil); err == nil {
 		t.Fatal("overwrote existing artifact")
+	}
+	if _, err := restoreRecoveryArtifact(t.Context(), artifactDir, filepath.Join(artifactDir, "restore"), nil, a.Digest); err == nil {
+		t.Fatal("allowed restore inside the artifact")
 	}
 	target := filepath.Join(dir, "target")
 	if _, err := restoreRecoveryArtifact(ctx, artifactDir, target, nil, a.Digest); !errors.Is(err, context.Canceled) {
@@ -504,5 +528,133 @@ func TestRecoveryRestorePrepareRunsBeforeActivation(t *testing.T) {
 		} else if data, err := os.ReadFile(filepath.Join(target, "prepared-metadata")); err != nil || string(data) != "local signature" {
 			t.Fatalf("prepared metadata missing: %s, %v", data, err)
 		}
+	}
+}
+
+func TestRecoveryStoreRejectsInvalidCreationOptions(t *testing.T) {
+	t.Parallel()
+	source, parent := recoveryTestSource(t), t.TempDir()
+	output := filepath.Join(parent, "artifact")
+	_, priv := newTestKeys(t)
+	for _, tc := range []struct {
+		kind, role string
+		format     int
+		key        ed25519.PrivateKey
+		want       string
+	}{
+		{"checkpoint", "low", recoveryFormat, priv, "checkpoint role"},
+		{"checkpoint", "high", recoveryFormat, nil, "private key"},
+		{"backup", "high", recoveryFormat, priv, "trusted manifest digest"},
+		{"backup", "high", recoveryFormat + 1, nil, "unsupported recovery format"},
+		{"backup", "other", recoveryFormat, nil, "incomplete recovery manifest"},
+	} {
+		m := recoveryManifest{Kind: tc.kind, Role: tc.role, Format: tc.format}
+		if _, err := writeRecoveryArtifact(t.Context(), source, output, m, tc.key); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("got %v, want %q", err, tc.want)
+		}
+	}
+	for _, size := range []int64{0, recoveryPartSize + 1} {
+		if _, err := writeRecoveryArtifactWithPartSize(t.Context(), source, output, recoveryTestManifest(), nil, size); err == nil {
+			t.Fatalf("accepted part size %d", size)
+		}
+	}
+	if files, err := os.ReadDir(parent); err != nil || len(files) != 0 {
+		t.Fatalf("invalid options left output files %v, %v", files, err)
+	}
+}
+
+func TestRecoveryStoreManifestBindsParts(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "backup")
+	a, err := writeRecoveryArtifact(t.Context(), recoveryTestSource(t), dir, recoveryTestManifest(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*recoveryManifest)
+		want   string
+	}{
+		{"no parts", func(m *recoveryManifest) { m.Parts = nil }, "no parts"},
+		{"reordered", func(m *recoveryManifest) { m.Parts[0].Path = recoveryPartName(1) }, "invalid recovery part"},
+		{"digest", func(m *recoveryManifest) { m.Parts[0].SHA256 = strings.Repeat("f", 64) }, "part checksum"},
+		{"trailing data", nil, "extra data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := a.Manifest
+			m.Parts = append([]recoveryPart(nil), m.Parts...)
+			if tc.mutate != nil {
+				tc.mutate(&m)
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mutate == nil {
+				raw = append(raw, []byte("{}")...)
+			}
+			writeFile(t, filepath.Join(dir, "manifest.json"), raw)
+			if _, err := verifyRecoveryArtifact(t.Context(), dir, nil, sha256Hex(raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecoveryStoreRejectsChangedSource(t *testing.T) {
+	t.Parallel()
+	source := t.TempDir()
+	file := filepath.Join(source, "source")
+	writeFile(t, file, []byte("payload"))
+	root, err := os.OpenRoot(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Stat("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The file may change between inventory and the archive copy. Moving
+	// the original aside keeps its inode allocated even on tiny filesystems.
+	writeFile(t, file, []byte("longer payload"))
+	if err := recoveryCopySourceFile(t.Context(), root, "source", info, io.Discard); err == nil {
+		t.Fatal("accepted a resized source")
+	}
+	if err := os.Rename(file, file+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoveryCopySourceFile(t.Context(), root, "source", info, io.Discard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing source: %v", err)
+	}
+	writeFile(t, file, []byte("payload"))
+	if err := recoveryCopySourceFile(t.Context(), root, "source", info, io.Discard); err == nil {
+		t.Fatal("accepted a replaced source of the same size")
+	}
+}
+
+func TestRecoveryStorePartChangesDuringRead(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	body := []byte("abcdefgh")
+	part := recoveryPart{Path: recoveryPartName(0), Size: int64(len(body)), SHA256: sha256Hex(body)}
+	path := filepath.Join(dir, part.Path)
+	reader := &recoveryPartReader{root: root, parts: []recoveryPart{part}}
+	defer reader.close()
+	if _, err := io.Copy(io.Discard, reader); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing first part: %v", err)
+	}
+	writeFile(t, path, body)
+	if _, err := io.ReadFull(reader, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, append(body, 'x'))
+	if _, err := io.Copy(io.Discard, reader); err == nil || !strings.Contains(err.Error(), "grew") {
+		t.Fatalf("appended part accepted: %v", err)
 	}
 }

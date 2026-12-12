@@ -322,6 +322,9 @@ func TestTerraformValidateManifest(t *testing.T) {
 		{"bad platform os", func(p *TerraformProvider, _ *TerraformModule, _ map[string]bool) {
 			p.Platforms[0].OS = ".."
 		}},
+		{"invalid module version", func(_ *TerraformProvider, mod *TerraformModule, _ map[string]bool) {
+			mod.Version = "v2.0.0"
+		}},
 		{"module path wrong", func(_ *TerraformProvider, mod *TerraformModule, _ map[string]bool) {
 			mod.Path = "terraform/modules/org/vpc/aws/2.0.0/evil.tar.gz"
 		}},
@@ -951,7 +954,7 @@ func TestTerraformResolveArchiveSubdir(t *testing.T) {
 			t.Errorf("resolveArchiveSubdir(%q) = (%q, %v), want %q", sub, got, err, want)
 		}
 	}
-	for _, sub := range []string{"..", "../x", "a\\b", "nope", "repo-abc/file.tf", "*/nope"} {
+	for _, sub := range []string{"..", "../x", "a\\b", "nope", "repo-abc/file.tf", "*/nope", ".", "["} {
 		if _, err := resolveArchiveSubdir(root, sub); err == nil {
 			t.Errorf("resolveArchiveSubdir(%q) = nil error, want error", sub)
 		}
@@ -1503,6 +1506,11 @@ func TestTerraformRouteHardening(t *testing.T) {
 		"/terraform/modules/..%2fx/module.tar.gz",
 		"/terraform/v1/providers/hashicorp/null/versions/extra",
 		"/terraform/v1/modules/org/vpc/aws/1.0.0/download/extra",
+		"/terraform/providers/hashicorp/null/1.0.0",
+		"/terraform/v1/providers/bad%20name/null/versions",
+		"/terraform/v1/providers/hashicorp/null/latest/download/linux/amd64",
+		"/terraform/v1/modules/bad%20name/vpc/aws/versions",
+		"/terraform/v1/modules/org//aws/versions",
 		"/terraform/nope",
 		"/terraform",
 	} {
@@ -1528,9 +1536,15 @@ func TestTerraformRouteHardening(t *testing.T) {
 		}
 	}
 
+	keys := filepath.Join(metaDir, "signing_keys.json")
+	if err := os.Remove(keys); err != nil {
+		t.Fatal(err)
+	}
+	assertHTTPStatus(t, srv.URL+"/terraform/v1/providers/hashicorp/null/1.0.0/download/linux/amd64", http.StatusInternalServerError)
+
 	// Corrupt stored signing keys surface as a 500 on the download descriptor
 	// rather than being embedded into a response.
-	writeFile(t, filepath.Join(metaDir, "signing_keys.json"), []byte("not json"))
+	writeFile(t, keys, []byte("not json"))
 	if code, _ := httpGet(t, srv.URL+"/terraform/v1/providers/hashicorp/null/1.0.0/download/linux/amd64"); code != http.StatusInternalServerError {
 		t.Errorf("download with corrupt stored keys = %d, want 500", code)
 	}
@@ -1579,5 +1593,177 @@ func TestTerraformCollectAdmin(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("collect %s: status = %d, want 400", body, resp.StatusCode)
 		}
+	}
+}
+
+func TestTerraformServiceDiscoveryFailures(t *testing.T) {
+	reg := newFakeTfRegistry(t)
+	ls, _ := tfTestLowServer(t, reg.srv.URL, "")
+	for _, tc := range []struct{ name, doc, want string }{
+		{"missing", "", "404"},
+		{"invalid", "{", "parse discovery document"},
+		{"bad-provider", `{"providers.v1":"%xx"}`, "invalid service URL"},
+		{"bad-module", `{"modules.v1":"ftp://example.org/modules/"}`, "not http(s)"},
+		{"modules-only", `{"modules.v1":"/modules/"}`, "does not offer the providers.v1 service"},
+		{"providers-only", `{"providers.v1":"/providers/"}`, "does not offer the modules.v1 service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.doc != "" {
+				reg.serveBytes("/"+tc.name+"/.well-known/terraform.json", []byte(tc.doc))
+			}
+			req := TerraformCollectRequest{
+				Registry:  reg.srv.URL + "/" + tc.name,
+				Providers: []string{"org/example"}, Modules: []string{"org/vpc/aws"},
+			}
+			res, err := ls.CollectTerraform(t.Context(), req)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || res.BundleID != "" {
+				t.Fatalf("want %q and no export, got %+v, %v", tc.want, res, err)
+			}
+		})
+	}
+}
+
+// A partial failure should report the failed step for each item and preserve
+// only the successfully resolved provider in the signed manifest.
+func TestTerraformPartialRegistryFailures(t *testing.T) {
+	reg := newFakeTfRegistry(t)
+	reg.registerProvider("org", "good", "1.0.0", false)
+	reg.serveBytes("/v1/providers/org/broken/versions", []byte("{"))
+	reg.serveBytes("/v1/providers/org/unreleased/versions", []byte(`{"versions":[{"version":"invalid"},{"version":"1.0.0-beta"}]}`))
+	reg.serveBytes("/v1/providers/org/invalid/1.0.0/download/linux/amd64", []byte("{"))
+	reg.serveBytes("/v1/providers/org/incomplete/1.0.0/download/linux/amd64", []byte("{}"))
+	reg.serveBytes("/v1/modules/org/broken/aws/versions", []byte("{"))
+	reg.registerModule("org", "invalid", "aws", "1.0.0", "/bad%xx")
+	reg.registerModule("org", "lost", "aws", "1.0.0", "/gone.tgz")
+	ls, _ := tfTestLowServer(t, reg.srv.URL, "")
+	res, err := ls.CollectTerraform(t.Context(), TerraformCollectRequest{
+		Providers: []string{"org/broken", "org/unreleased", "org/missing", "org/invalid@1.0.0", "org/incomplete@1.0.0", "org/missing-download@1.0.0", "org/good"},
+		Modules:   []string{"org/broken/aws", "org/missing/aws", "org/invalid/aws", "org/lost/aws"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"org/broken": "parse provider versions", "org/unreleased": "no release versions",
+		"org/missing": "404", "org/invalid": "parse download descriptor",
+		"org/incomplete": "download descriptor is missing", "org/missing-download": "404",
+		"org/broken/aws": "parse module versions", "org/missing/aws": "404",
+		"org/invalid/aws": "invalid URL escape", "org/lost/aws": "404",
+	}
+	for _, failure := range res.SkippedModules {
+		if reason, ok := want[failure.Module]; !ok || !strings.Contains(failure.Error, reason) {
+			t.Errorf("unexpected failure %+v, want %q", failure, reason)
+		}
+		delete(want, failure.Module)
+	}
+	m := readBundleManifest(t, ls, res.BundleID)
+	if len(want) != 0 || len(m.Files) != 4 || len(m.Terraform.Modules) != 0 || len(m.Terraform.Providers) != 1 || m.Terraform.Providers[0].Type != "good" {
+		t.Fatalf("missing failures: %v, manifest: %+v", want, m.Terraform)
+	}
+}
+
+// Incomplete verification chains must roll back even a successfully staged ZIP.
+func TestTerraformIncompleteProviderChain(t *testing.T) {
+	reg := newFakeTfRegistry(t)
+	zip := []byte("provider")
+	reg.serveBytes("/zip", zip)
+	sum := aptSHA256(zip)
+	reg.serveBytes("/sums", []byte(sum+"  "+tfProviderZipName("demo", "1.0.0", "linux", "amd64")))
+	reg.serveBytes("/sig", []byte("signature"))
+	for _, tc := range []struct{ missing, want string }{
+		{"zip", "404"}, {"sums", "404"}, {"sig", "404"}, {"keys", "no signing keys"},
+	} {
+		t.Run(tc.missing, func(t *testing.T) {
+			link := func(part string) string {
+				if part == tc.missing {
+					return reg.srv.URL + "/missing"
+				}
+				return reg.srv.URL + "/" + part
+			}
+			desc := map[string]any{
+				"shasum": sum, "download_url": link("zip"),
+				"shasums_url": link("sums"), "shasums_signature_url": link("sig"),
+			}
+			if tc.missing != "keys" {
+				desc["signing_keys"] = map[string]any{"gpg_public_keys": []any{}}
+			}
+			prefix := "/" + tc.missing + "/"
+			reg.mux.HandleFunc(prefix+"org/demo/1.0.0/download/linux/amd64", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, desc) })
+			c := tfCollector{stageRoot: t.TempDir(), disc: tfDiscovery{providers: reg.srv.URL + prefix}}
+			manifest, failures := c.collectAll(t.Context(), TerraformCollectRequest{Providers: []string{"org/demo@1.0.0"}})
+			if len(failures) != 1 || !strings.Contains(failures[0].Error, tc.want) || len(c.files) != 0 || len(manifest.Providers) != 0 {
+				t.Fatalf("provider escaped rollback: failures=%+v files=%+v providers=%+v", failures, c.files, manifest.Providers)
+			}
+		})
+	}
+}
+
+// A failed archive selection must clean up its temporary tree and leave
+// an earlier successful download untouched.
+func TestTerraformRepackFailureCleanup(t *testing.T) {
+	reg := newFakeTfRegistry(t)
+	reg.serveBytes("/invalid.tgz", []byte("not gzip"))
+	reg.serveBytes("/empty.tgz", tfTestTarGz(t, map[string]string{"root/.git/config": "not module content"}))
+	reg.serveBytes("/valid.tgz", tfTestTarGz(t, map[string]string{"root/main.tf": "# module"}))
+	reg.serveBytes("/duplicate.tgz", tfTestTarGz(t, map[string]string{"root/main.tf": "first", "./root/main.tf": "second"}))
+	reg.serveBytes("/blocked.tgz", tfTestTarGz(t, map[string]string{"root": "file", "root/main.tf": "second"}))
+	ls, _ := tfTestLowServer(t, reg.srv.URL, "")
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "module.tar.gz")
+	writeFile(t, dst, []byte("existing"))
+	for _, source := range []string{
+		"/missing.tgz//root", "/invalid.tgz//root", "/empty.tgz//root",
+		"/duplicate.tgz//root", "/blocked.tgz//root", "/valid.tgz//missing",
+	} {
+		if _, _, err := ls.fetchTerraformModuleArchive(t.Context(), reg.srv.URL+source, dst); err == nil {
+			t.Errorf("unexpected success for %q", source)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+			t.Fatalf("staging files after %q: %v, %v", source, files, err)
+		}
+		if b, err := os.ReadFile(dst); err != nil || string(b) != "existing" {
+			t.Fatalf("destination after %q: %q, %v", source, b, err)
+		}
+	}
+}
+
+// A second platform may arrive later. Until both the checksums and the zip
+// are available, only the previously installed platform should be advertised.
+func TestTerraformProviderPlatformRetry(t *testing.T) {
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	p, _, _, _ := tfTestCanonicalRecords()
+	p.Platforms[0].SHA256 = aptSHA256([]byte("amd64"))
+	amd := p.Platforms[0]
+	arm := amd
+	arm.Arch = "arm64"
+	arm.Filename = tfProviderZipName(p.Type, p.Version, arm.OS, arm.Arch)
+	arm.Path = path.Join(path.Dir(amd.Path), arm.Filename)
+	arm.SHA256 = aptSHA256([]byte("arm64"))
+	dir := filepath.Join(hs.downloadDir, filepath.Dir(p.SHASumsPath))
+	mustMkdir(t, dir)
+	writeFile(t, filepath.Join(dir, amd.Filename), []byte("amd64"))
+	if err := hs.publishTerraformProvider(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing checksums: %v", err)
+	}
+	writeFile(t, filepath.Join(hs.downloadDir, p.SHASumsPath), []byte(amd.SHA256+"  "+amd.Filename+"\n"+arm.SHA256+"  "+arm.Filename+"\n"))
+	if err := hs.publishTerraformProvider(p); err != nil {
+		t.Fatal(err)
+	}
+	p.Platforms = []TerraformPlatform{arm}
+	if err := hs.publishTerraformProvider(p); err == nil || !strings.Contains(err.Error(), "zip missing") {
+		t.Fatalf("missing platform: %v", err)
+	}
+	stored, err := hs.readTfProviderMeta(p.Namespace, p.Type, p.Version)
+	if err != nil || len(stored.Platforms) != 1 || stored.Platforms[0] != amd {
+		t.Fatalf("prior platform: %+v, %v", stored, err)
+	}
+	writeFile(t, filepath.Join(dir, arm.Filename), []byte("arm64"))
+	if err := hs.publishTerraformProvider(p); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = hs.readTfProviderMeta(p.Namespace, p.Type, p.Version)
+	if err != nil || len(stored.Platforms) != 2 || stored.Platforms[0] != amd || stored.Platforms[1] != arm {
+		t.Fatalf("merged platforms: %+v, %v", stored, err)
 	}
 }

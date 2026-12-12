@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,6 +108,44 @@ func TestRecoveryRetentionRejectsUnsafePlans(t *testing.T) {
 		name   string
 		change func(*testing.T, *retentionOptions, ed25519.PrivateKey)
 	}{
+		{name: "duplicate checkpoint", change: func(_ *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			o.Checkpoints = append(o.Checkpoints, o.Checkpoints[0])
+		}},
+		{name: "negative receiver floor", change: func(_ *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			o.ReceiverFloors = map[string]int64{streamGo: -1}
+		}},
+		{name: "spool overlaps archive", change: func(_ *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			o.ExportDir = filepath.Join(o.Root, "bundles")
+		}},
+		{name: "spool has a directory", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			mustMkdir(t, filepath.Join(o.ExportDir, "new"))
+		}},
+		{name: "unfinished spool write", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			writeFile(t, filepath.Join(o.ExportDir, "incoming.tmp"), nil)
+		}},
+		{name: "unfinished archive write", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			writeFile(t, filepath.Join(o.Root, "bundles", "incoming.tmp"), nil)
+		}},
+		{name: "missing pending metadata database", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			if err := os.Remove(filepath.Join(o.Root, "exported.db")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable pending metadata", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			writeFile(t, filepath.Join(o.Root, "exported.db"), []byte("damaged database"))
+		}},
+		{name: "invalid signature before checkpoint", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			o.ReceiverFloors = map[string]int64{streamGo: 0}
+			writeFile(t, filepath.Join(o.Root, "bundles", bundleIDFor(streamGo, 1)+".manifest.json.sig"), []byte("invalid"))
+		}},
+		{name: "receiver needs missing pre-checkpoint bundle", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
+			o.ReceiverFloors = map[string]int64{streamGo: 0}
+			for _, suffix := range bundleSuffixes() {
+				if err := os.Remove(filepath.Join(o.Root, "bundles", bundleIDFor(streamGo, 1)+suffix)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
 		{name: "missing checkpoint", change: func(_ *testing.T, o *retentionOptions, _ ed25519.PrivateKey) { o.Checkpoints = nil }},
 		{name: "missing replay bundle", change: func(t *testing.T, o *retentionOptions, _ ed25519.PrivateKey) {
 			for _, suffix := range bundleSuffixes() {
@@ -152,7 +192,7 @@ func TestRecoveryRetentionRejectsUnsafePlans(t *testing.T) {
 
 func TestRecoveryRetentionApplyRejectsChangedInputs(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"plan", "archive", "state", "checkpoint", "spool"} {
+	for _, kind := range []string{"plan", "archive", "state", "checkpoint", "spool", "different spool", "different checkpoint", "missing root", "invalid key"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			opts, _ := retentionTestFixture(t)
@@ -161,6 +201,14 @@ func TestRecoveryRetentionApplyRejectsChangedInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch kind {
+			case "different spool":
+				opts.ExportDir = t.TempDir()
+			case "different checkpoint":
+				opts.Checkpoints = []string{t.TempDir()}
+			case "missing root":
+				opts.Root = filepath.Join(t.TempDir(), "missing")
+			case "invalid key":
+				opts.PublicKey = nil
 			case "plan":
 				plan.Cutoffs[streamGo] = 2
 			case "archive":
@@ -175,7 +223,7 @@ func TestRecoveryRetentionApplyRejectsChangedInputs(t *testing.T) {
 			if err := applyRecoveryRetention(t.Context(), opts, plan); err == nil {
 				t.Fatal("changed inputs accepted")
 			}
-			if !bundleCompleteInDir(filepath.Join(opts.Root, "bundles"), bundleIDFor(streamGo, 1)) {
+			if !bundleCompleteInDir(filepath.Join(plan.Root, "bundles"), bundleIDFor(streamGo, 1)) {
 				t.Fatal("rejected apply deleted archive")
 			}
 		})
@@ -277,7 +325,7 @@ func TestRecoveryRetentionResumesInterruptedDeletion(t *testing.T) {
 	}
 }
 
-func TestRecoveryRetentionResumeRejectsChangedTail(t *testing.T) {
+func TestRecoveryRetentionResumeRejectsChangedInputs(t *testing.T) {
 	t.Parallel()
 	opts, _ := retentionTestFixture(t)
 	plan, err := planRecoveryRetention(t.Context(), opts)
@@ -295,13 +343,38 @@ func TestRecoveryRetentionResumeRejectsChangedTail(t *testing.T) {
 	if err := persistRetentionLedger(opts.Root, plan); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(opts.Root, "bundles", bundleIDFor(streamGo, 2)+".tar.gz"), []byte("changed replay tail"))
-	if err := applyRecoveryRetention(t.Context(), opts, plan); err == nil {
-		t.Fatal("changed tail allowed interrupted deletion to resume")
+	archive := filepath.Join(opts.Root, "bundles")
+	checkBlocked := func(want string) {
+		t.Helper()
+		if err := applyRecoveryRetention(t.Context(), opts, plan); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("resume: got %v, want %q", err, want)
+		}
+		if !bundleCompleteInDir(archive, bundleIDFor(streamGo, 1)) {
+			t.Fatal("invalid resume deleted archive")
+		}
 	}
-	if !bundleCompleteInDir(filepath.Join(opts.Root, "bundles"), bundleIDFor(streamGo, 1)) {
-		t.Fatal("invalid resume deleted archive")
+	// Files added while the prune was stopped must be considered even
+	// though they were absent from the original fingerprint inventory.
+	extra := filepath.Join(opts.ExportDir, "incoming")
+	writeFile(t, extra, []byte("pending"))
+	checkBlocked("retention resume input changed")
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
 	}
+	ledger, err := loadRecoveryLedger(opts.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger.NextSequences[streamGo]++
+	if err := writeJSONAtomic(filepath.Join(opts.Root, "recovery-ledger.json"), ledger, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkBlocked("retention ledger changed")
+	if err := persistRetentionLedger(opts.Root, plan); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(archive, bundleIDFor(streamGo, 2)+".tar.gz"), []byte("changed replay tail"))
+	checkBlocked("retention resume input changed")
 }
 
 func TestRecoveryRetentionLedgerRejectsCorruptionAndRollback(t *testing.T) {
@@ -371,5 +444,141 @@ func TestRecoveryRetentionAdvancesCheckpointAcrossPruneCycles(t *testing.T) {
 	opts.Checkpoints = []string{oldCheckpoint, newCheckpoint}
 	if _, err := planRecoveryRetention(t.Context(), opts); err == nil {
 		t.Fatal("retired checkpoint with a pruned tail became eligible again")
+	}
+}
+
+func TestRecoveryRetentionLegacyStateAndEmptyPlan(t *testing.T) {
+	t.Parallel()
+	opts, _ := retentionTestFixture(t)
+	opts.AllowBootstrap = false
+	state := filepath.Join(opts.Root, "low-state.json")
+	for _, tc := range []struct{ data, want string }{
+		{`{"next_sequence":-1}`, "invalid legacy"},
+		{`{"sequences":{"go":0}}`, "invalid low sequence"},
+		{`{"next_sequence":3} {}`, "trailing data"},
+	} {
+		writeFile(t, state, []byte(tc.data))
+		if _, err := planRecoveryRetention(t.Context(), opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("state %q: expected %q, got %v", tc.data, tc.want, err)
+		}
+	}
+	writeFile(t, state, []byte(`{"next_sequence":3}`))
+	initial, err := initialRetentionPlan(opts)
+	if err != nil || initial.Tips[streamGo] != 2 {
+		t.Fatalf("legacy state lost before reading the archive: %+v, %v", initial.Tips, err)
+	}
+	plan, err := planRecoveryRetention(t.Context(), opts)
+	if err != nil || plan.Tips[streamGo] != 2 || len(plan.Candidates) != 0 {
+		t.Fatalf("expected a blocked legacy plan at sequence 2, got %+v, %v", plan, err)
+	}
+	if err := applyRecoveryRetention(t.Context(), opts, plan); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{recoveryRetentionJournalDir(opts.Root), filepath.Join(opts.Root, "recovery-ledger.json")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("empty plan created retention state at %s: %v", path, err)
+		}
+	}
+}
+
+func TestRecoveryRetentionRejectsUntrustedJournal(t *testing.T) {
+	t.Parallel()
+	opts, _ := retentionTestFixture(t)
+	plan, err := planRecoveryRetention(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := persistRetentionLedger(opts.Root, plan); err != nil {
+		t.Fatal(err)
+	}
+	dir := recoveryRetentionJournalDir(opts.Root)
+	mustMkdir(t, dir)
+	path := filepath.Join(dir, "plan-"+plan.ID+".json")
+	for _, data := range []string{"{", `{"format":1,"complete":true}`} {
+		writeFile(t, path, []byte(data))
+		if err := applyRecoveryRetention(t.Context(), opts, plan); err == nil {
+			t.Fatalf("accepted corrupted journal %q", data)
+		}
+		if _, err := loadRecoveryLedger(opts.Root); err == nil {
+			t.Fatal("corrupt journal permitted startup with unverified ledger")
+		}
+		if _, err := planRecoveryRetention(t.Context(), opts); err == nil {
+			t.Fatal("corrupt journal permitted a second plan")
+		}
+	}
+	if err := os.Rename(path, filepath.Join(dir, "plan-unknown.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRecoveryRetentionIdle(opts.Root); err == nil || !strings.Contains(err.Error(), "unknown retention journal") {
+		t.Fatalf("unexpected journal accepted: %v", err)
+	}
+	if _, err := loadRecoveryLedger(opts.Root); err == nil || !bundleCompleteInDir(filepath.Join(opts.Root, "bundles"), bundleIDFor(streamGo, 1)) {
+		t.Fatal("unexpected journal did not protect the sequence floor and archive")
+	}
+}
+
+func TestRecoveryRetentionCLIRejectsInvalidInputs(t *testing.T) {
+	t.Parallel()
+	opts, _ := retentionTestFixture(t)
+	dir := t.TempDir()
+	key, wrong := filepath.Join(dir, "public.key"), filepath.Join(dir, "wrong.key")
+	other, _ := newTestKeys(t)
+	for path, pub := range map[string]ed25519.PublicKey{key: opts.PublicKey, wrong: other} {
+		if err := writeKeyFile(path, pub, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := filepath.Join(dir, "plan.json")
+	plan := []string{
+		"--root", opts.Root, "--export-dir", opts.ExportDir, "--checkpoint", opts.Checkpoints[0],
+		"--public-key", key, "--output", saved, "--allow-bootstrap",
+	}
+	apply := []string{"--plan", saved, "--public-key", key}
+	run := func(action string, args []string) error {
+		return executeRecoveryCommand(t.Context(), "retention", action, args, io.Discard, io.Discard)
+	}
+	if err := run("plan", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("plan", plan); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing plan was not protected: %v", err)
+	}
+	broken := filepath.Join(dir, "corrupt.json")
+	writeFile(t, broken, []byte("{"))
+	missing := filepath.Join(dir, "missing")
+	for _, tc := range []struct {
+		action string
+		args   []string
+		want   string
+	}{
+		{"plan", nil, "required"},
+		{"plan", []string{"extra"}, "unexpected arguments"},
+		{"plan", append(plan, "--output", filepath.Join(missing, "plan")), "missing"},
+		{"plan", append(plan, "--receiver-floor", "go=-1"), "invalid receiver floor"},
+		{"plan", append(plan, "--checkpoint", opts.Checkpoints[0]), "duplicate retained checkpoint"},
+		{"plan", append(plan, "--root", missing), "missing"},
+		{"plan", append(plan, "--export-dir", key), "not a directory"},
+		{"plan", append(plan, "--checkpoint", missing), "missing"},
+		{"apply", nil, "required"},
+		{"apply", []string{"extra"}, "unexpected arguments"},
+		{"apply", append(apply, "--plan", missing), "missing"},
+		{"apply", append(apply, "--plan", broken), "decode retention plan"},
+		{"apply", append(apply, "--public-key", missing), "missing"},
+		{"apply", append(apply, "--public-key", wrong), "public key does not match"},
+	} {
+		if err := run(tc.action, tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %v: got %v, want %q", tc.action, tc.args, err, tc.want)
+		}
+	}
+	writeFile(t, filepath.Join(opts.ExportDir, diodeHeartbeatFileName), []byte("changed"))
+	if err := run("apply", apply); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale plan: %v", err)
+	}
+	writeFile(t, saved, []byte("{}"))
+	if err := run("apply", apply); err == nil || !strings.Contains(err.Error(), "plan ID") {
+		t.Fatalf("altered plan: %v", err)
+	}
+	if !bundleCompleteInDir(filepath.Join(opts.Root, "bundles"), bundleIDFor(streamGo, 1)) {
+		t.Fatal("unsuccessful CLI apply removed archived data")
 	}
 }

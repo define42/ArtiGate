@@ -176,3 +176,48 @@ func TestScanCatalogDetailAdvisory(t *testing.T) {
 		}
 	}
 }
+
+func TestScanCatalogRecovers(t *testing.T) {
+	t.Parallel()
+	s := newTestHighServer(t, nil)
+	c, err := s.securityCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.closeSecurityCatalog)
+	ctx := t.Context()
+	id := bundleIDFor(streamGo, 1)
+	second := bundleIDFor(streamGo, 2)
+	key := sha256Hex([]byte("subject"))
+	first := filepath.Join(c.reports, id)
+	index := filepath.Join(first, "index.json")
+	if err := s.reconcileScanCatalog(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.indexBundle(ctx, id); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent report root: %v", err)
+	}
+	mustMkdir(t, first)
+	mustMkdir(t, filepath.Join(c.reports, ".unpublished"))
+	catalogTestReports(t, s.cfg.Root, second, key, key, "second", `{"matches":[]}`)
+	// A damaged bundle must not hide another completed bundle. Updating
+	// only the nested index must be enough to make the next pass succeed.
+	for _, input := range []string{"", "{", `{"bundle_id":"go-bundle-000002"}`, `{"bundle_id":"go-bundle-000001","artifacts":[{"sbom":"unrelated"}]}`} {
+		if input != "" {
+			writeFile(t, index, []byte(input))
+		}
+		if err := s.reconcileScanCatalog(ctx, c); err == nil || !strings.Contains(err.Error(), id) {
+			t.Fatalf("index %q: %v", input, err)
+		}
+		if rows, err := c.search(ctx, "", 10, 0); err != nil || len(rows) != 1 || rows[0].BundleID != second {
+			t.Fatalf("partial catalog: %+v, %v", rows, err)
+		}
+	}
+	catalogTestReports(t, s.cfg.Root, id, key, key, "first", `{"matches":[]}`)
+	if err := s.reconcileScanCatalog(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := c.lookup(ctx, "", key, 10, 0); err != nil || len(rows) != 2 {
+		t.Fatalf("repaired catalog: %+v, %v", rows, err)
+	}
+}

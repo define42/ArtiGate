@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -279,4 +280,104 @@ func TestRecoveryBackupWALChild(t *testing.T) {
 	// Emulate process death without SQLite Close/checkpoint. The parent waits
 	// for process exit before copying, so the backup source is truly stopped.
 	os.Exit(0)
+}
+
+func TestRecoveryBackupSequenceMigration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		role, state string
+		want        int64
+	}{
+		{"low", `{"next_sequence":8}`, 7},
+		{"high", `{"last_imported_sequence":7}`, 7},
+		{"low", `{"next_sequence":8,"sequences":{"go":11}}`, 10},
+		{"high", `{"last_imported_sequence":7,"imported":{"go":10}}`, 10},
+	} {
+		got, err := recoveryBackupStreamsFromState([]byte(tc.state), tc.role)
+		if err != nil || len(got) != 1 || got[streamGo] != tc.want {
+			t.Errorf("%s sequence state %s: got %v, %v, want go=%d", tc.role, tc.state, got, err, tc.want)
+		}
+	}
+}
+
+func TestRecoveryBackupRejectsCorruptSequenceState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ role, state, message string }{
+		{"low", "{", "read backup export state"},
+		{"high", "{", "read backup import state"},
+		{"low", `{"next_sequence":-1}`, "invalid legacy next sequence"},
+		{"low", `{"sequences":{"go":0}}`, "invalid next sequence"},
+		{"high", `{"imported":{"go":-1}}`, "invalid backup stream"},
+		{"high", `{"imported":{"unknown":1}}`, "invalid backup stream"},
+	} {
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, recoveryStatePath(tc.role)), []byte(tc.state))
+		if tc.role == "low" {
+			writeFile(t, filepath.Join(root, "exported.db"), []byte("opaque database"))
+		}
+		backup := filepath.Join(t.TempDir(), "backup")
+		_, err := createRecoveryBackup(t.Context(), tc.role, root, backup)
+		if err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("%s backup, state %s: got %v, want %q", tc.role, tc.state, err, tc.message)
+		}
+		if _, err := os.Stat(backup); !os.IsNotExist(err) {
+			t.Fatalf("bad state published a backup: %v", err)
+		}
+	}
+}
+
+func TestRecoveryBackupRejectsIncompleteInventory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		role, message string
+		files         []string
+	}{
+		{"high", "missing import-state.json", []string{"python-index.json"}},
+		{"low", "missing low-state.json or exported.db", []string{"low-state.json"}},
+		{"low", "sidecars without watches.db", []string{"low-state.json", "exported.db", "watches.db-wal"}},
+	} {
+		source := t.TempDir()
+		for _, file := range tc.files {
+			writeFile(t, filepath.Join(source, file), []byte("{}"))
+		}
+		dir := filepath.Join(t.TempDir(), "backup")
+		a, err := writeRecoveryArtifact(t.Context(), source, dir, recoveryManifest{Kind: "backup", Role: tc.role}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyRecoveryArtifact(t.Context(), dir, nil, a.Digest); err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("%s inventory %v: got %v, want %q", tc.role, tc.files, err, tc.message)
+		}
+	}
+}
+
+func TestRecoveryBackupRejectsUnsafeCopy(t *testing.T) {
+	t.Parallel()
+	root := recoveryTestSource(t)
+	ctx := t.Context()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, tc := range []struct {
+		ctx            context.Context
+		source, target string
+		paths          []string
+	}{
+		{ctx, root, filepath.Join(root, "staging"), recoveryHighBackupPaths()},
+		{ctx, filepath.Join(root, "missing"), t.TempDir(), recoveryHighBackupPaths()},
+		{ctx, root, t.TempDir(), []string{"../outside"}},
+		{cancelled, root, t.TempDir(), recoveryHighBackupPaths()},
+	} {
+		if err := copyRecoveryPaths(tc.ctx, tc.source, tc.target, tc.paths); err == nil {
+			t.Errorf("accepted copy %s to %s for %v", tc.source, tc.target, tc.paths)
+		}
+	}
+	target := t.TempDir()
+	file := filepath.Join(target, "import-state.json")
+	writeFile(t, file, []byte("existing"))
+	if err := copyRecoveryPaths(ctx, root, target, []string{"import-state.json"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("destination collision: %v", err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "existing" {
+		t.Fatalf("collision changed destination: %q, %v", data, err)
+	}
 }

@@ -227,6 +227,8 @@ func TestHelmChartURL(t *testing.T) {
 		{"relative against repo path", "https://charts.example.com/stable", "web-1.0.0.tgz", "https://charts.example.com/stable/web-1.0.0.tgz", false},
 		{"non-http scheme rejected", "https://charts.example.com", "ftp://evil.example/x.tgz", "", true},
 		{"no download url", "https://charts.example.com", "", "", true},
+		{"bad base escape", "https://charts.example.com/%", "web.tgz", "", true},
+		{"bad chart escape", "https://charts.example.com", "%xx.tgz", "", true},
 	}
 	for _, tt := range tests {
 		entry := &helmUpstreamEntry{Name: "web", Version: "1.0.0"}
@@ -1036,13 +1038,17 @@ func TestHelmCollectAdmin(t *testing.T) {
 		t.Errorf("unexpected collect result: %+v", res)
 	}
 
-	bad, err := http.Post(srv.URL+"/admin/helm/collect", "application/json", strings.NewReader(`{}`)) //nolint:noctx // test request
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = bad.Body.Close()
-	if bad.StatusCode != http.StatusBadRequest {
-		t.Errorf("empty collect status %d, want 400", bad.StatusCode)
+	for _, invalid := range []string{
+		`{}`, `{`, fmt.Sprintf(`{"url":%q}`, repo.URL),
+		fmt.Sprintf(`{"url":%q,"charts":["bad/name"]}`, repo.URL),
+		fmt.Sprintf(`{"url":%q,"charts":["web@bad"]}`, repo.URL),
+		fmt.Sprintf(`{"url":%q,"name":"bad/name","charts":["web"]}`, repo.URL),
+	} {
+		rec := httptest.NewRecorder()
+		ls.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/helm/collect", strings.NewReader(invalid)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("collect %s: status %d, want 400", invalid, rec.Code)
+		}
 	}
 }
 
@@ -1137,5 +1143,147 @@ func TestHelmDetailLegacyStemFallback(t *testing.T) {
 	// identity check must refuse to answer for it.
 	if _, err := hs.helmDetail("legacy/a-1@1.0.0"); err == nil {
 		t.Error("legacy stem must not answer for the colliding sibling chart")
+	}
+}
+
+func TestHelmBrokenUpstream(t *testing.T) {
+	ls, _ := newHelmLowServer(t)
+	mux := http.NewServeMux()
+	repo := httptest.NewServer(mux)
+	defer repo.Close()
+	for _, tc := range []struct{ repo, index, want string }{
+		{"missing", "", "404"},
+		{"invalid", "entries: [", "parse index.yaml"},
+		{"empty", "entries: {}", "lists no charts"},
+		{"bad-version", "entries: {web: [{name: web, version: invalid}]}", "no usable version"},
+		{"no-url", "entries: {web: [{name: web, version: 1.0.0}]}", "no download URL"},
+	} {
+		t.Run(tc.repo, func(t *testing.T) {
+			if tc.index != "" {
+				mux.HandleFunc("/"+tc.repo+"/index.yaml", func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, tc.index)
+				})
+			}
+			req := HelmCollectRequest{URL: repo.URL + "/" + tc.repo, Charts: []string{"web"}}
+			res, err := ls.CollectHelm(t.Context(), req)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || res.BundleID != "" {
+				t.Fatalf("want %q and no export, got %+v, %v", tc.want, res, err)
+			}
+		})
+	}
+}
+
+// An optional provenance file may be an error page or a truncated download.
+// Neither should drop the chart or leave a partial signature in the bundle.
+func TestHelmUnusableProvenance(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/index.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "entries:\n  web:\n    - {name: web, version: 1.0.0, urls: [old.tgz]}\n    - {name: web, version: 2.0.0, urls: [new.tgz]}")
+	})
+	for file, version := range map[string]string{"old.tgz": "1.0.0", "new.tgz": "2.0.0"} {
+		body := helmTestChartTgz(t, "web", version)
+		mux.HandleFunc("/"+file, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) })
+	}
+	mux.HandleFunc("/old.tgz.prov", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<html>unavailable</html>")
+	})
+	mux.HandleFunc("/new.tgz.prov", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "200")
+		_, _ = io.WriteString(w, "-----BEGIN PGP SIGNED MESSAGE-----")
+	})
+	up := httptest.NewServer(mux)
+	defer up.Close()
+	ls, _ := newHelmLowServer(t)
+	res, err := ls.CollectHelm(t.Context(), HelmCollectRequest{URL: up.URL, Charts: []string{"web", "web@1.0.0", "web@2.0.0"}})
+	if err != nil || len(res.SkippedModules) != 0 {
+		t.Fatalf("collect: %+v, %v", res, err)
+	}
+	m := readBundleManifest(t, ls, res.BundleID)
+	charts := m.Helm.Repos[0].Charts
+	if len(m.Files) != 2 || len(charts) != 2 || charts[0].Version != "1.0.0" || charts[1].Version != "2.0.0" ||
+		charts[0].ProvPath != "" || charts[1].ProvPath != "" {
+		t.Fatalf("want one unsigned archive per version, got %+v, files %+v", charts, m.Files)
+	}
+}
+
+// A stale archive reference or a broken metadata record must disappear from
+// all three views of the repository without hiding other chart versions.
+func TestHelmIncompleteCatalog(t *testing.T) {
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	dir := filepath.Join(hs.helmDir(), "stable")
+	meta := filepath.Join(dir, "metadata")
+	mustMkdir(t, meta)
+	mustMkdir(t, filepath.Join(dir, "charts"))
+	mustMkdir(t, filepath.Join(hs.helmDir(), "empty"))
+	writeFile(t, filepath.Join(hs.helmDir(), "README"), []byte("notes"))
+	for _, id := range []string{"web@1.10.0", "web@1.2.0", "db@1.0.0"} {
+		name, version, _ := strings.Cut(id, "@")
+		file := helmChartFilename(name, version)
+		writeFile(t, filepath.Join(dir, "charts", file), helmTestChartTgz(t, name, version))
+		chart := HelmChart{Name: name, Version: version, Filename: file, Path: helmChartRel("stable", file)}
+		if err := hs.publishHelmChart("stable", chart); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string]string{
+		"tmp": "unfinished", "bad.json": "{",
+		"path.json":  `{"filename":"charts/web.tgz","metadata":{"name":"bad","version":"1.0.0"}}`,
+		"lost.json":  `{"filename":"lost.tgz","metadata":{"name":"lost","version":"1.0.0"}}`,
+		"empty.json": `{"filename":"db_1.0.0.tgz","metadata":{"version":"1.0.0"}}`,
+	} {
+		writeFile(t, filepath.Join(meta, name), []byte(data))
+	}
+	if err := hs.regenerateHelmIndex("stable"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := hs.listHelmCharts()
+	if err != nil || len(items) != 2 || items[0].Module != "stable/db" || items[1].Module != "stable/web" ||
+		strings.Join(items[1].Versions, ",") != "1.2.0,1.10.0" {
+		t.Fatalf("dashboard: %+v, %v", items, err)
+	}
+	srv := httptest.NewServer(hs)
+	defer srv.Close()
+	code, body := httpGet(t, srv.URL+"/helm/stable/index.yaml")
+	var idx helmIndex
+	if code != http.StatusOK || yaml.Unmarshal([]byte(body), &idx) != nil || len(idx.Entries) != 2 ||
+		strings.Join(helmEntryVersions(idx, "web"), ",") != "1.10.0,1.2.0" {
+		t.Fatalf("index: HTTP %d, %s", code, body)
+	}
+	assertHTTPStatus(t, srv.URL+"/helm/stable/charts/lost-1.0.0.tgz", http.StatusNotFound)
+	if aliases, ok := hs.helmAliasIndex("stable"); !ok || len(aliases) != 3 || aliases["db-1.0.0.tgz"] != "db_1.0.0.tgz" {
+		t.Fatalf("aliases: %v", aliases)
+	}
+}
+
+// Rejected charts should never acquire a metadata record, even when the
+// chart archive itself has already been installed by an earlier content part.
+func TestHelmRejectsBrokenCharts(t *testing.T) {
+	pub, _ := newTestKeys(t)
+	hs := newTestHighServer(t, pub)
+	dir := filepath.Join(hs.helmDir(), "stable")
+	mustMkdir(t, filepath.Join(dir, "charts"))
+	chart := HelmChart{Name: "web", Version: "1.0.0", Filename: "web_1.0.0.tgz"}
+	chart.Path = helmChartRel("stable", chart.Filename)
+	archive := filepath.Join(hs.downloadDir, chart.Path)
+	for _, tc := range []struct{ name, entry, body, want string }{
+		{"missing", "", "", "no such file"},
+		{"invalid-gzip", "", "invalid archive", "invalid header"},
+		{"no-chart", "web/README", "# web", "no Chart.yaml"},
+		{"invalid-yaml", "web/Chart.yaml", "name: [", "parse Chart.yaml"},
+		{"invalid-metadata", "web/Chart.yaml", "invalid: .nan", "not JSON-compatible"},
+		{"wrong-version", "web/Chart.yaml", "name: web\nversion: 2.0.0", "version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.entry != "" {
+				writeTestTarGz(t, archive, []tarEntry{{tc.entry, []byte(tc.body)}})
+			} else if tc.body != "" {
+				writeFile(t, archive, []byte(tc.body))
+			}
+			err := hs.publishHelmChart("stable", chart)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || fileExists(filepath.Join(dir, "metadata", "web_1.0.0.json")) {
+				t.Fatalf("want %q and no metadata, got %v", tc.want, err)
+			}
+		})
 	}
 }

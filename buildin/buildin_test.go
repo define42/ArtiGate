@@ -1,10 +1,30 @@
 package buildin
 
 import (
+	"embed"
+	"errors"
 	"io/fs"
 	"strings"
 	"testing"
 )
+
+// An incomplete build must report which definition is missing and must
+// never offer the UI a partially populated catalog.
+func TestSourcesMissingDefinition(t *testing.T) {
+	original := files
+	t.Cleanup(func() { files = original })
+	files = embed.FS{}
+
+	src, err := Sources()
+	var pathErr *fs.PathError
+	if src != nil || !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &pathErr) {
+		t.Fatalf("missing source returned %v, %v", src, err)
+	}
+	stream, _, ok := strings.Cut(pathErr.Path, "/")
+	if !ok || !strings.Contains(err.Error(), "read built-in "+stream+" source "+pathErr.Path) {
+		t.Fatalf("missing stream or filename in diagnostic: %v", err)
+	}
+}
 
 // TestSourcesCatalogMatchesEmbeddedFiles pins the catalog/file pairing both
 // ways: every catalog entry must load a real embedded file, and every embedded

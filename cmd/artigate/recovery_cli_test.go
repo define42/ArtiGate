@@ -233,3 +233,100 @@ func TestRecoveryCLIRejectsMisplacedRepositorySigningFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryCheckpointCLI(t *testing.T) {
+	t.Parallel()
+	pub, priv := newTestKeys(t)
+	dir := t.TempDir()
+	privateKey, publicKey := filepath.Join(dir, "private"), filepath.Join(dir, "public")
+	if err := writeKeyFile(privateKey, priv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeKeyFile(publicKey, pub, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := checkpointTestRoot(t, nil)
+	// A legacy sender records the next Go sequence. Its checkpoint must
+	// report the last committed sequence, one lower.
+	writeFile(t, filepath.Join(root, "low-state.json"), []byte(`{"next_sequence":2}`))
+	archive := filepath.Join(root, "bundles")
+	writeSignedBundle(t, archive, priv, 1, 0, []moduleSpec{{"example.com/recovered", "v1.0.0"}})
+	writeFile(t, filepath.Join(archive, "readme.txt"), []byte("ignore this file"))
+	output, target := filepath.Join(dir, "snapshot"), filepath.Join(dir, "restored")
+	run := func(directory string, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := runRecovery("checkpoint", args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%s exit %d: %s", args[0], code, stderr.String())
+		}
+		var summary struct {
+			Digest    string           `json:"manifest_sha256"`
+			Directory string           `json:"directory"`
+			Streams   map[string]int64 `json:"streams"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+			t.Fatal(err)
+		}
+		if summary.Directory != directory || summary.Streams[streamGo] != 1 || !recoveryValidDigest(summary.Digest) {
+			t.Fatalf("%s returned %+v", args[0], summary)
+		}
+		return summary.Digest
+	}
+	digest := run(output, "create", "--root", root, "--private-key", privateKey, "--output", output)
+	if got := run(output, "verify", "--input", output, "--public-key", publicKey); got != digest {
+		t.Fatalf("verified digest %s, expected %s", got, digest)
+	}
+	if got := run(target, "restore", "--input", output, "--public-key", publicKey, "--digest", digest, "--root", target); got != digest {
+		t.Fatalf("restored digest %s, expected %s", got, digest)
+	}
+	hs, err := NewHighServer(HighConfig{Root: target, Landing: t.TempDir()}, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.importedSequence(streamGo) != 1 || !hs.isComplete("example.com/recovered", "v1.0.0") {
+		t.Fatal("restored receiver lost the module or its sequence")
+	}
+}
+
+func TestRecoveryCLIRejectsInvalidInputs(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	_, priv := newTestKeys(t)
+	privateKey := filepath.Join(root, "private")
+	if err := writeKeyFile(privateKey, priv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing, output := filepath.Join(root, "absent"), filepath.Join(t.TempDir(), "output")
+	for _, tc := range []struct {
+		group, message string
+		args           []string
+	}{
+		{"backup", "--role", []string{"create", "--root", root, "--output", output}},
+		{"backup", "import-state.json", []string{"create", "--role", "high", "--root", root, "--output", output}},
+		{"backup", "--public-key is only", []string{"verify", "--input", root, "--digest", "unused", "--public-key", privateKey}},
+		{"checkpoint", "--private-key", []string{"create", "--root", root, "--output", output}},
+		{"checkpoint", "--base requires", []string{"create", "--root", root, "--private-key", privateKey, "--output", output, "--base", root}},
+		{"checkpoint", "base digest requires", []string{"create", "--root", root, "--private-key", privateKey, "--output", output, "--base-digest", "unused"}},
+		{"checkpoint", missing, []string{"create", "--root", root, "--private-key", missing, "--output", output}},
+		{"checkpoint", missing, []string{"create", "--root", missing, "--private-key", privateKey, "--output", output}},
+		{"checkpoint", "existing directory", []string{"create", "--root", privateKey, "--private-key", privateKey, "--output", output}},
+		{"checkpoint", "unexpected arguments", []string{"create", "extra"}},
+		{"checkpoint", "flag provided", []string{"verify", "--unknown"}},
+		{"checkpoint", "--public-key", []string{"verify", "--input", root}},
+		{"checkpoint", "--root", []string{"verify", "--input", root, "--root", output}},
+		{"checkpoint", "--digest", []string{"restore", "--input", root, "--root", output}},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runRecovery(tc.group, tc.args, &stdout, &stderr)
+		if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.message) {
+			t.Errorf("%s %v: exit %d, stdout=%q, stderr=%q", tc.group, tc.args, code, stdout.String(), stderr.String())
+		}
+	}
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("failed commands exposed output: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runRecovery("checkpoint", []string{"create", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "-private-key") {
+		t.Fatalf("checkpoint create help: exit %d, %s", code, stderr.String())
+	}
+}
